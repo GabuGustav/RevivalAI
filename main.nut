@@ -48,7 +48,7 @@ class RevivalAI extends AIController {
 
         this.PickAndBuildHQ();
         this.state.ReconcileInventory();
-        AILog.Info("Revival AI v4.0 online! Double-Track Signals + Rail Upgrades + Airport active. HQ: " + AITown.GetName(this.hq_town_id));
+        AILog.Info("Revival AI v2 online. Company-state persistence active. HQ: " + AITown.GetName(this.hq_town_id));
 
         while (true) {
             this.ManageFinances(4500000);
