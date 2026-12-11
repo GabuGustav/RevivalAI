@@ -1,6 +1,6 @@
 /*
- * Reserve-first finance policy. Routine expansion is funded from cash, not
- * automatic borrowing to an arbitrary balance target.
+ * Liquidity policy: retain an emergency reserve while maintaining enough
+ * working capital for planned expansion. Borrowing is capped by the configured ceiling.
  */
 class RevivalEconomicManager {
     company_id = null;
@@ -17,7 +17,7 @@ class RevivalEconomicManager {
         if (cost < 0 || reserve_after < 0) return false;
         return this.GetBalance() >= cost + reserve_after;
     }
-    function ManageLiquidity(reserve, max_loan) {
+    function ManageLiquidity(reserve, max_loan, expansion_target) {
         this.emergency_reserve = reserve;
         this.loan_ceiling = max_loan;
         local balance = this.GetBalance();
@@ -25,24 +25,33 @@ class RevivalEconomicManager {
         local interval = AICompany.GetLoanInterval();
         local maximum = AICompany.GetMaxLoanAmount();
         if (interval <= 0) return;
-        if (balance < reserve / 3 && loan < maximum && loan < max_loan) {
-            local missing = reserve - balance;
-            local draw = ((missing + interval - 1) / interval).tointeger() * interval;
+
+        // Preserve an emergency cash floor, but also provide enough working
+        // capital for the first viable route. Without this, a new company can
+        // remain below every CanInvest() threshold forever.
+        local loan_limit = max_loan;
+        if (loan_limit > maximum) loan_limit = maximum;
+        if (balance < expansion_target && loan < loan_limit) {
+            local missing = expansion_target - balance;
+            local draw = (((missing + interval - 1) / interval).tointeger()) * interval;
             local next_loan = loan + draw;
-            if (next_loan > maximum) next_loan = maximum;
-            if (next_loan > max_loan) next_loan = max_loan;
+            if (next_loan > loan_limit) next_loan = loan_limit;
             if (next_loan > loan) {
                 AICompany.SetLoanAmount(next_loan);
-                AILog.Warning("[Finance] Emergency liquidity draw: " + (next_loan - loan) + ".");
+                AILog.Warning("[Finance] Expansion funding draw: " + (next_loan - loan) +
+                    "; cash target=" + expansion_target + ", loan=" + next_loan + ".");
             }
             return;
         }
-        if (loan > 0 && balance > reserve + interval * 3) {
-            local repayment = (((balance - reserve - interval * 2) / interval).tointeger()) * interval;
-            if (repayment > loan) repayment = loan;
-            if (repayment > 0) {
-                AICompany.SetLoanAmount(loan - repayment);
-                AILog.Info("[Finance] Repaid " + repayment + " from surplus cash.");
+
+        // Repay only genuine surplus above the operating-capital target. This
+        // prevents debt repayment from immediately starving construction.
+        if (loan > 0 && balance > expansion_target + 1500000) {
+            local repayable = (((balance - expansion_target - 1000000) / interval).tointeger()) * interval;
+            if (repayable > loan) repayable = loan;
+            if (repayable > 0) {
+                AICompany.SetLoanAmount(loan - repayable);
+                AILog.Info("[Finance] Repaid " + repayable + " from surplus above expansion capital.");
             }
         }
     }
