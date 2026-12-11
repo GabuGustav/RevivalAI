@@ -3,13 +3,20 @@ setlocal EnableExtensions EnableDelayedExpansion
 
 set "SOURCE_DIR=%~dp0"
 if "%SOURCE_DIR:~-1%"=="\" set "SOURCE_DIR=%SOURCE_DIR:~0,-1%"
+
+for %%I in ("%SOURCE_DIR%") do (
+    set "PARENT_DIR=%%~dpI"
+    set "FOLDER_NAME=%%~nxI"
+)
+if "%PARENT_DIR:~-1%"=="\" set "PARENT_DIR=%PARENT_DIR:~0,-1%"
+
 if not defined OPENTTD_AI_DEST set "OPENTTD_AI_DEST=D:\OpenTTD\content_download\ai"
 set "DEST_DIR=%OPENTTD_AI_DEST%"
 set "TAR_PATH=%DEST_DIR%\RevivalAI.tar"
 set "LAST_STATE="
 set "TAR_EXE="
-set "GIT_USR_BIN=C:\Program Files\Git\usr\bin"
-set "TAR_SOURCE_DIR="
+set "CYGPATH_EXE=C:\Program Files\Git\usr\bin\cygpath.exe"
+set "TAR_PARENT_DIR="
 set "TAR_ARCHIVE_PATH="
 
 title RevivalAI Package Watcher (Press ESC to Exit)
@@ -35,18 +42,17 @@ if not defined TAR_EXE (
     exit /b 1
 )
 
-if not exist "%GIT_USR_BIN%\cygpath.exe" (
-    echo [ERROR] cygpath.exe was not found in Git for Windows.
+if not exist "%CYGPATH_EXE%" (
+    echo [ERROR] cygpath.exe was not found at "%CYGPATH_EXE%".
     exit /b 1
 )
 
-rem Put Git for Windows utilities on PATH so FOR /F can invoke cygpath safely.
-set "PATH=%GIT_USR_BIN%;%PATH%"
-for /f "delims=" %%P in ('cygpath -u "%SOURCE_DIR%"') do set "TAR_SOURCE_DIR=%%P"
-for /f "delims=" %%P in ('cygpath -u "%TAR_PATH%"') do set "TAR_ARCHIVE_PATH=%%P"
+rem Extra outer quotes prevent cmd.exe from stripping quotes around C:\Program Files
+for /f "delims=" %%P in ('""%CYGPATH_EXE%" -u "%PARENT_DIR%""') do set "TAR_PARENT_DIR=%%P"
+for /f "delims=" %%P in ('""%CYGPATH_EXE%" -u "%TAR_PATH%""') do set "TAR_ARCHIVE_PATH=%%P"
 
-if not defined TAR_SOURCE_DIR (
-    echo [ERROR] Could not convert the source directory for Git TAR.
+if not defined TAR_PARENT_DIR (
+    echo [ERROR] Could not convert the parent directory for Git TAR.
     exit /b 1
 )
 if not defined TAR_ARCHIVE_PATH (
@@ -66,7 +72,7 @@ for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$root=$env:SO
 if not "!CURR_STATE!"=="!LAST_STATE!" (
     cls
     echo ========================================================
-    echo   [DETECTED CHANGE] Packaging RevivalAI...
+    echo   [DETECTED CHANGE] Packaging %FOLDER_NAME%...
     echo   Time: %TIME%
     echo   Destination: %DEST_DIR%
     echo   TAR: %TAR_EXE%
@@ -74,7 +80,7 @@ if not "!CURR_STATE!"=="!LAST_STATE!" (
 
     if not exist "%DEST_DIR%" mkdir "%DEST_DIR%"
 
-    "%TAR_EXE%" -cf "%TAR_ARCHIVE_PATH%" --exclude=.git --exclude=.github --exclude=docs --exclude=build.bat --exclude=README.md --exclude=CHANGELOG.md --exclude=tests --exclude=.gitignore --exclude=*.tar -C "%TAR_SOURCE_DIR%" .
+    "%TAR_EXE%" -cf "%TAR_ARCHIVE_PATH%" --exclude=.git --exclude=.github --exclude=docs --exclude=build.bat --exclude=README.md --exclude=CHANGELOG.md --exclude=tests --exclude=.gitignore --exclude=*.tar -C "%TAR_PARENT_DIR%" "%FOLDER_NAME%"
 
     if !errorlevel! equ 0 (
         echo.
