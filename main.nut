@@ -164,7 +164,13 @@ class RevivalAI extends AIController {
             }
         }
 
-        if (AIController.GetSetting("use_rail") != 0) {
+        // Rail planning is expensive; run a deliberate opportunity scan
+        // periodically instead of repeating a full pathfinder search every tick.
+        if (AIController.GetSetting("use_rail") != 0 && (this.strategy_cycles % 30) == 0) {
+            AILog.Info("[Rail] Scheduled opportunity scan. Passenger budget=" +
+                (this.economy.CanInvest(3000000, 1500000) ? "ready" : "blocked") +
+                "; freight budget=" +
+                (this.economy.CanInvest(4000000, 1500000) ? "ready" : "blocked") + ".");
             if (this.economy.CanInvest(3000000, 1500000) &&
                 this.rail_builder.BuildTownToTownPassengerRail(this.hq_town_id, mode != 2)) return;
             if (this.economy.CanInvest(4000000, 1500000))
