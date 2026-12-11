@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — version 3
+## Unreleased — version 4
 
 ### Added
 - Persisted rail construction jobs with per-command asset ledgers, reverse-order rollback on immediate infrastructure failure, and startup auditing for interrupted builds.
@@ -15,10 +15,14 @@
 - Rail investment now checks estimated infrastructure and train purchase costs against cash plus the emergency reserve.
 - Rail type selection now affects future construction only instead of converting the entire map.
 - Air builders verify aircraft orders/startup and clean up failed aircraft routes.
-- Finance protects an emergency reserve, avoids routine borrowing to a fixed cash target, and pauses expansion when most of the fleet is loss-making.
+- Finance protects an emergency reserve and avoids routine borrowing to a fixed cash target. A loss-making vehicle no longer freezes expansion across every transport mode.
+- Airport/aircraft combinations are ranked by passenger capacity relative to aircraft running cost, purchase cost and airport maintenance instead of choosing the fastest plane and first available airport type.
+- Transport modes can be enabled or disabled independently in AI settings; rail pathfinding runs on a scheduled scan instead of repeating expensive searches every strategy tick.
+- Freight rail station discovery now treats any positive producer count as valid; the documented 8-unit minimum remains for cargo acceptance.
+- Strategy heartbeat and rail discovery logs expose fleet profitability, mode settings, budget gates and common station-site failures.
 - Rival detection is refreshed each cycle; retaliation only runs while rival stations are actively detected.
 - HQ selection retries alternative towns instead of recording a town where HQ construction failed.
-- AI metadata version incremented to 3.
+- AI metadata version incremented to 4.
 
 ### Known limitations
 - Failed rail infrastructure builds use best-effort reverse-order rollback. If rollback is incomplete, or the AI is interrupted mid-build, the asset ledger is retained for manual recovery; post-crash demolition is intentionally not automatic.
