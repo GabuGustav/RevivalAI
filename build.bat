@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 set "SOURCE_DIR=%~dp0"
-if not defined OPENTTD_AI_DEST set "OPENTTD_AI_DEST=%USERPROFILE%\Documents\OpenTTD\content_download\ai"
+if not defined OPENTTD_AI_DEST set "OPENTTD_AI_DEST=D:\OpenTTD\content_download\ai"
 set "DEST_DIR=%OPENTTD_AI_DEST%"
 set "TAR_PATH=%DEST_DIR%\RevivalAI.tar"
 set "LAST_STATE="
