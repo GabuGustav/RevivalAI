@@ -29,7 +29,7 @@ class RevivalCompanyState {
 
     function Load(data) {
         if (data == null || typeof(data) != "table") return;
-        if ("schema" in data && data.schema > 1) {
+        if ("schema" in data && typeof(data.schema) == "integer" && data.schema > 1) {
             AILog.Warning("[State] Save data uses a newer schema; retaining safe defaults.");
             return;
         }
@@ -53,18 +53,27 @@ class RevivalCompanyState {
         this.known_vehicles = live_vehicles;
 
         foreach (route in this.routes) {
-            if (!("status" in route) || route.status != "operational") continue;
-            if (!("stations" in route) || typeof(route.stations) != "array" || route.stations.len() == 0) continue;
-            local missing_station = false;
-            foreach (station_id in route.stations) {
-                if (!this.Contains(live_stations, station_id)) {
-                    missing_station = true;
-                    break;
+            if (typeof(route) != "table" || !("status" in route) || route.status != "operational") continue;
+            local missing_asset = false;
+            if ("stations" in route && typeof(route.stations) == "array") {
+                foreach (station_id in route.stations) {
+                    if (!this.Contains(live_stations, station_id)) {
+                        missing_asset = true;
+                        break;
+                    }
                 }
             }
-            if (missing_station) {
+            if (!missing_asset && "vehicles" in route && typeof(route.vehicles) == "array") {
+                foreach (vehicle_id in route.vehicles) {
+                    if (!this.Contains(live_vehicles, vehicle_id)) {
+                        missing_asset = true;
+                        break;
+                    }
+                }
+            }
+            if (missing_asset) {
                 route.status = "needs_attention";
-                AILog.Warning("[State] Route " + route.id + " references missing station infrastructure.");
+                AILog.Warning("[State] Route " + route.id + " references missing infrastructure or vehicles.");
             }
         }
     }
@@ -81,7 +90,7 @@ class RevivalCompanyState {
 
     function SetRouteStatus(route_id, status) {
         foreach (route in this.routes) {
-            if (route.id != route_id) continue;
+            if (typeof(route) != "table" || !("id" in route) || route.id != route_id) continue;
             route.status = status;
             return true;
         }
@@ -97,7 +106,7 @@ class RevivalCompanyState {
     function CompleteConstruction(job_id, succeeded, reason) {
         for (local i = 0; i < this.pending_jobs.len(); i++) {
             local job = this.pending_jobs[i];
-            if (job.id != job_id) continue;
+            if (typeof(job) != "table" || !("id" in job) || job.id != job_id) continue;
             this.pending_jobs.remove(i);
             if (!succeeded) {
                 this.failed_jobs.append({
