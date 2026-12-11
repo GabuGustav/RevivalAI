@@ -19,8 +19,9 @@
 2. Revalidate the HQ town and retry site selection if needed.
 3. Scan company stations for rival station tiles within the configured radius.
 4. Select strategy from stance and current rival detections.
-5. Apply estimated-cost plus reserve gates before construction.
-6. Audit route assets and refresh fleet counts.
+5. Apply estimated-cost plus reserve gates and per-mode user settings before construction.
+6. Run rail opportunity/pathfinding scans on a scheduled cadence rather than every strategy tick.
+7. Audit route assets and refresh fleet counts.
 7. Yield to the game and repeat.
 
 Rival detection is transient. A rival is an active provocation only while its station tiles remain inside the configured radius of one of our stations. Aggressive mode does not permanently disable expansion when no rival is present.
@@ -32,9 +33,9 @@ Builders must verify critical infrastructure commands, vehicle purchase, orders 
 The state module supports route records with statuses such as `candidate`, `approved`, `building`, `unverified`, `operational`, `needs_attention`, `recovering` and `retired`. Builders register routes after station IDs, primary vehicles, orders and startup have been checked. Reconciliation intersects the vehicles ordered to both route stations, so automatic vehicle renewal can replace vehicle IDs without permanently orphaning the route. Missing stations or fewer active primary vehicles than the route's configured `expected_vehicles` move the route to `needs_attention`; it returns to `operational` only when the expected service fleet is present again. The registry is not yet a complete route profitability database.
 
 ## Economics and intelligence
-The economic manager uses a reserve-first policy: no routine borrowing to reach an expansion target; emergency credit only below a fraction of reserve; debt repayment from surplus; construction gated by estimated cost plus reserve.
+The economic manager uses a reserve-first policy: no routine borrowing to reach an expansion target; emergency credit only below a fraction of reserve; debt repayment from surplus; construction gated by estimated cost plus reserve. A loss-making vehicle no longer globally freezes every transport mode; investment is not blocked across the whole company by one weak service.
 
-The market analyzer scores passenger-town piggyback opportunities using population and distance, requiring rival-station presence. The controller pauses new network expansion when aggregate previous-year fleet profit is negative and at least half of the primary fleet was unprofitable. Rail and air builders retain their own candidate discovery. Expected route revenue, capital payback, capacity utilization and cargo-flow forecasts are not yet modeled.
+The market analyzer scores passenger-town piggyback opportunities using population and distance, requiring rival-station presence. The controller pauses new network expansion when aggregate previous-year fleet profit is negative and at least half of the primary fleet was unprofitable. Rail and air builders retain their own candidate discovery. Aircraft/airport combinations are ranked by passenger capacity relative to annual aircraft running cost, purchase cost and airport maintenance. This is a heuristic, not a route-revenue forecast. Expected route revenue, capital payback, capacity utilization and cargo-flow forecasts are not yet modeled. Road, air and rail construction can be independently enabled or disabled in AI settings.
 
 The route manager samples the previous-year profit of registered primary vehicles and stores a route-level total. The fleet manager provides live vehicle counts and aggregate previous-year profit/unprofitable-vehicle counts. Automated replacement, retirement, capacity balancing and ROI-based investment selection remain future extensions.
 
