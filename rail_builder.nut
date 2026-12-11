@@ -1,0 +1,398 @@
+﻿class RailBuilder {
+    company_id = null;
+    current_rail_type = null;
+
+    constructor(comp_id) {
+        this.company_id = comp_id;
+    }
+
+    function GetCheapestRailType() {
+        local rail_types = AIRailTypeList();
+        if (rail_types.IsEmpty()) return null;
+        rail_types.Valuate(AIRail.GetBuildCost, AIRail.BT_TRACK);
+        rail_types.Sort(AIList.SORT_BY_VALUE, true);
+        return rail_types.Begin();
+    }
+
+    function GetFastestRailType() {
+        local rail_types = AIRailTypeList();
+        if (rail_types.IsEmpty()) return null;
+        rail_types.Valuate(AIRail.GetMaxSpeed);
+        rail_types.Sort(AIList.SORT_BY_VALUE, false);
+        return rail_types.Begin();
+    }
+
+    function UpgradeNetworkIfFeasible(balance) {
+        if (balance < 15000000) return false;
+        local best_rt = this.GetFastestRailType();
+        if (best_rt == null || best_rt == this.current_rail_type) return false;
+
+        local stations = AIStationList(AIStation.STATION_TRAIN);
+        if (stations.IsEmpty()) return false;
+
+        AIRail.SetCurrentRailType(best_rt);
+        local corner1 = AIMap.GetTileIndex(1, 1);
+        local corner2 = AIMap.GetTileIndex(AIMap.GetMapSizeX() - 2, AIMap.GetMapSizeY() - 2);
+
+        if (AIRail.ConvertRailType(corner1, corner2, best_rt)) {
+            this.current_rail_type = best_rt;
+            AILog.Info("[Rail Upgrade] Upgraded entire rail network to " + AIRail.GetName(best_rt) + "!");
+            return true;
+        }
+        return false;
+    }
+
+    function BuildTownToTownPassengerRail(hq_town_id, avoid_competitors) {
+        if (this.current_rail_type == null) this.current_rail_type = this.GetCheapestRailType();
+        if (this.current_rail_type == null) return false;
+        AIRail.SetCurrentRailType(this.current_rail_type);
+
+        local pass_id = this.GetPassengerCargoID();
+        if (pass_id == null) return false;
+
+        local loco_id = this.GetBestLocomotive(this.current_rail_type);
+        local wagon_id = this.GetBestWagon(pass_id, this.current_rail_type);
+        if (loco_id == null || wagon_id == null) return false;
+
+        local hq_loc = AITown.GetLocation(hq_town_id);
+        local towns = AITownList();
+        towns.Valuate(AITown.GetDistanceManhattanToTile, hq_loc);
+        towns.KeepBetweenValue(30, 120);
+        towns.Sort(AIList.SORT_BY_VALUE, true);
+        towns.KeepTop(10);
+
+        foreach (dest_town, _ in towns) {
+            if (dest_town == hq_town_id) continue;
+            local dest_loc = AITown.GetLocation(dest_town);
+            if (avoid_competitors && this.HasRivalStationNearby(dest_loc, 10)) continue;
+
+            local st_a = this.FindBestStationSite(hq_loc, dest_loc, pass_id, true, hq_town_id);
+            if (st_a == null) continue;
+
+            local st_b = this.FindBestStationSite(dest_loc, hq_loc, pass_id, true, dest_town);
+            if (st_b == null) continue;
+
+            AILog.Info("[Rail] Testing multi-orientation double-track: " + AITown.GetName(hq_town_id) + " (" + st_a.label + ") <-> " + AITown.GetName(dest_town) + " (" + st_b.label + ")");
+            if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, pass_id, loco_id, wagon_id, false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function BuildFreightRailRoute(avoid_competitors) {
+        if (this.current_rail_type == null) this.current_rail_type = this.GetCheapestRailType();
+        if (this.current_rail_type == null) return false;
+        AIRail.SetCurrentRailType(this.current_rail_type);
+
+        local cargos = AICargoList();
+        cargos.Valuate(AICargo.HasCargoClass, AICargo.CC_PASSENGERS);
+        cargos.KeepValue(0);
+        cargos.Valuate(AICargo.HasCargoClass, AICargo.CC_MAIL);
+        cargos.KeepValue(0);
+        cargos.Valuate(AICargo.GetCargoIncome, 50, 20);
+        cargos.Sort(AIList.SORT_BY_VALUE, false);
+
+        foreach (cargo_id, _ in cargos) {
+            local loco_id = this.GetBestLocomotive(this.current_rail_type);
+            local wagon_id = this.GetBestWagon(cargo_id, this.current_rail_type);
+            if (loco_id == null || wagon_id == null) continue;
+
+            local producers = AIIndustryList_CargoProducing(cargo_id);
+            producers.Valuate(AIIndustry.GetLastMonthProduction, cargo_id);
+            producers.KeepAboveValue(45);
+            producers.Sort(AIList.SORT_BY_VALUE, false);
+            producers.KeepTop(8);
+
+            foreach (prod_id, _ in producers) {
+                local prod_loc = AIIndustry.GetLocation(prod_id);
+                if (avoid_competitors && this.HasRivalStationNearby(prod_loc, 10)) continue;
+
+                local consumers = AIIndustryList_CargoAccepting(cargo_id);
+                consumers.Valuate(AIIndustry.GetDistanceManhattanToTile, prod_loc);
+                consumers.KeepBetweenValue(30, 130);
+                consumers.Sort(AIList.SORT_BY_VALUE, true);
+                consumers.KeepTop(4);
+
+                foreach (cons_id, _ in consumers) {
+                    local cons_loc = AIIndustry.GetLocation(cons_id);
+                    if (avoid_competitors && this.HasRivalStationNearby(cons_loc, 10)) continue;
+
+                    local st_a = this.FindBestStationSite(prod_loc, cons_loc, cargo_id, true, null);
+                    if (st_a == null) continue;
+
+                    local st_b = this.FindBestStationSite(cons_loc, prod_loc, cargo_id, false, null);
+                    if (st_b == null) continue;
+
+                    AILog.Info("[Rail] Testing freight railway: " + AIIndustry.GetName(prod_id) + " -> " + AIIndustry.GetName(cons_id));
+                    if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, true)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    function BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, full_load) {
+        // 1. Pathfind Track 1 (Outbound)
+        local path1 = this.FindRailPath(st_a.lead1, st_a.exit1, st_b.lead1, st_b.exit1, []);
+        if (typeof(path1) != "instance") {
+            AILog.Warning("[Rail] Outbound route blocked—skipping cleanly.");
+            return false;
+        }
+
+        // 2. Pathfind Track 2 (Return) - flexible routing so it shares tight bridges/valleys if needed
+        local path2 = this.FindRailPath(st_b.lead2, st_b.exit2, st_a.lead2, st_a.exit2, []);
+        if (typeof(path2) != "instance") {
+            AILog.Warning("[Rail] Return route blocked—skipping cleanly.");
+            return false;
+        }
+
+        // 3. Full AITestMode Dry-Run of stations + throats + both tracks + depot
+        {
+            local test = AITestMode();
+            if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) return false;
+            if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) return false;
+
+            if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1)) return false;
+            if (!AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2)) return false;
+            if (!AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1)) return false;
+            if (!AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) return false;
+
+            if (!this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, false)) return false;
+            if (!this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, false)) return false;
+            if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1)) return false;
+        }
+
+        // 4. Dry-run passed 100%! Build everything for real
+        AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW);
+        AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW);
+
+        AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1);
+        AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2);
+        AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1);
+        AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2);
+
+        this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, true);
+        this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, true);
+
+        AIRail.BuildRailDepot(st_a.depot, st_a.exit1);
+        AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1);
+        AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1);
+
+        // 5. Launch 2 Trains on the double-track line
+        for (local tr = 0; tr < 2; tr++) {
+            local train = AIVehicle.BuildVehicle(st_a.depot, loco_id);
+            if (!AIVehicle.IsValidVehicle(train)) break;
+
+            for (local w = 0; w < 4; w++) {
+                local wagon = AIVehicle.BuildVehicle(st_a.depot, wagon_id);
+                if (AIVehicle.IsValidVehicle(wagon)) {
+                    AIVehicle.RefitVehicle(wagon, cargo_id);
+                    AIVehicle.MoveWagon(wagon, 0, train, w);
+                }
+            }
+
+            AIOrder.AppendOrder(train, st_a.tile, full_load ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE);
+            AIOrder.AppendOrder(train, st_b.tile, AIOrder.OF_NONE);
+            AIVehicle.StartStopVehicle(train);
+        }
+
+        AILog.Info("[Rail] SUCCESS! Built double-track railway (" + st_a.label + " <-> " + st_b.label + ") with 2x " + AIEngine.GetName(loco_id) + "!");
+        return true;
+    }
+
+    function FindRailPath(start_lead, start_exit, end_lead, end_exit, ignored_tiles) {
+        local pf = RailPathFinder();
+        pf.cost.turn = 100;
+        pf.cost.slope = 150;
+        pf.InitializePath([[start_lead, start_exit]], [[end_lead, end_exit]], ignored_tiles);
+
+        local path = false;
+        local iter = 18000;
+        while (path == false && iter > 0) {
+            path = pf.FindPath(300);
+            iter -= 300;
+        }
+        return path;
+    }
+
+    function LayPathWithSignals(path, start_exit_tile, end_exit_tile, place_signals) {
+        local nodes = [];
+        local cur = path;
+        while (cur != null) {
+            nodes.append(cur.GetTile());
+            cur = cur.GetParent();
+        }
+        nodes.reverse();
+
+        local seq = [start_exit_tile];
+        foreach (n in nodes) {
+            if (seq[seq.len() - 1] != n) seq.append(n);
+        }
+        if (seq[seq.len() - 1] != end_exit_tile) seq.append(end_exit_tile);
+
+        for (local i = 1; i < seq.len() - 1; i++) {
+            local prev = seq[i - 1];
+            local curr = seq[i];
+            local next = seq[i + 1];
+
+            if (AIMap.DistanceManhattan(prev, curr) == 1 && AIMap.DistanceManhattan(curr, next) == 1) {
+                if (!AIRail.BuildRail(prev, curr, next)) return false;
+
+                if (place_signals && (i % 6 == 0) && !AIRail.IsRailStationTile(curr)) {
+                    AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS_ONEWAY);
+                }
+            } else if (AIMap.DistanceManhattan(curr, next) > 1) {
+                if (!AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {
+                    if (AITunnel.GetOtherTunnelEnd(curr) == next) {
+                        if (!AITunnel.BuildTunnel(AIVehicle.VT_RAIL, curr)) return false;
+                    } else {
+                        local bridges = AIBridgeList_Length(AIMap.DistanceManhattan(curr, next) + 1);
+                        bridges.Valuate(AIBridge.GetMaxSpeed);
+                        bridges.Sort(AIList.SORT_BY_VALUE, false);
+                        if (bridges.IsEmpty() || !AIBridge.BuildBridge(AIVehicle.VT_RAIL, bridges.Begin(), curr, next)) return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Evaluates all 4 exit orientations (East, West, South, North) ranked by direction toward target_tile!
+    function FindBestStationSite(center_tile, target_tile, cargo_id, is_producer, required_town_id) {
+        local cx = AIMap.GetTileX(center_tile);
+        local cy = AIMap.GetTileY(center_tile);
+        local tx = AIMap.GetTileX(target_tile);
+        local ty = AIMap.GetTileY(target_tile);
+        local cov = AIStation.GetCoverageRadius(AIStation.STATION_TRAIN);
+
+        // Order the 4 orientations so the one pointing closest toward target_tile is tested first
+        local dirs = [
+            { label = "East",  dx = 1,  dy = 0,  score = (tx - cx) },
+            { label = "West",  dx = -1, dy = 0,  score = (cx - tx) },
+            { label = "South", dx = 0,  dy = 1,  score = (ty - cy) },
+            { label = "North", dx = 0,  dy = -1, score = (cy - ty) }
+        ];
+        dirs.sort(function(a, b) { if (b.score > a.score) return 1; if (b.score < a.score) return -1; return 0; });
+
+        for (local r = 2; r <= 9; r++) {
+            for (local x = cx - r; x <= cx + r; x++) {
+                for (local y = cy - r; y <= cy + r; y++) {
+                    local base_tile = AIMap.GetTileIndex(x, y);
+                    if (!AIMap.IsValidTile(base_tile)) continue;
+                    if (required_town_id != null && AITile.GetClosestTown(base_tile) != required_town_id) continue;
+
+                    foreach (d in dirs) {
+                        local site = this.TryBuildSiteAt(x, y, d, cargo_id, is_producer, cov);
+                        if (site != null) return site;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    function TryBuildSiteAt(x, y, d, cargo_id, is_producer, cov) {
+        // Along-platform step (dx, dy) and across-platform step (px, py)
+        local is_x = (d.dx != 0);
+        local dir = is_x ? AIRail.RAILTRACK_NE_SW : AIRail.RAILTRACK_NW_SE;
+        local px = is_x ? 0 : 1;
+        local py = is_x ? 1 : 0;
+
+        // Station top-left tile must always be the minimum (x, y) corner of the 2x3 platform block
+        local start_x = (d.dx == -1) ? (x - 2) : x;
+        local start_y = (d.dy == -1) ? (y - 2) : y;
+        local st_tile = AIMap.GetTileIndex(start_x, start_y);
+        if (!AIMap.IsValidTile(st_tile)) return null;
+
+        // Check all 5 tiles along exit direction (3 station + exit + lead) across 2 platforms
+        for (local step = 0; step < 5; step++) {
+            for (local plat = 0; plat < 2; plat++) {
+                local tx = x + (d.dx * step) + (px * plat);
+                local ty = y + (d.dy * step) + (py * plat);
+                local t = AIMap.GetTileIndex(tx, ty);
+                if (!AIMap.IsValidTile(t) || !AITile.IsBuildable(t) || AITile.GetSlope(t) != AITile.SLOPE_FLAT) {
+                    return null;
+                }
+            }
+        }
+
+        // Check depot tile adjacent to exit1 on the outside (-px, -py)
+        local exit1_x = x + (d.dx * 3);
+        local exit1_y = y + (d.dy * 3);
+        local dep_x = exit1_x - px;
+        local dep_y = exit1_y - py;
+        local dep = AIMap.GetTileIndex(dep_x, dep_y);
+        if (!AIMap.IsValidTile(dep) || !AITile.IsBuildable(dep) || AITile.GetSlope(dep) != AITile.SLOPE_FLAT) {
+            return null;
+        }
+
+        local w = is_x ? 3 : 2;
+        local h = is_x ? 2 : 3;
+        local val = is_producer ? AITile.GetCargoProduction(st_tile, cargo_id, w, h, cov)
+                                : AITile.GetCargoAcceptance(st_tile, cargo_id, w, h, cov);
+        if (val < 8) return null;
+
+        return {
+            label = d.label,
+            dir = dir,
+            num_plat = 2,
+            plat_len = 3,
+            tile = st_tile,
+            prev1 = AIMap.GetTileIndex(x + (d.dx * 2), y + (d.dy * 2)),
+            exit1 = AIMap.GetTileIndex(exit1_x, exit1_y),
+            lead1 = AIMap.GetTileIndex(x + (d.dx * 4), y + (d.dy * 4)),
+            prev2 = AIMap.GetTileIndex(x + (d.dx * 2) + px, y + (d.dy * 2) + py),
+            exit2 = AIMap.GetTileIndex(exit1_x + px, exit1_y + py),
+            lead2 = AIMap.GetTileIndex(x + (d.dx * 4) + px, y + (d.dy * 4) + py),
+            depot = dep
+        };
+    }
+
+    function GetPassengerCargoID() {
+        local cargos = AICargoList();
+        cargos.Valuate(AICargo.HasCargoClass, AICargo.CC_PASSENGERS);
+        cargos.KeepValue(1);
+        return cargos.IsEmpty() ? null : cargos.Begin();
+    }
+
+    function GetBestLocomotive(rail_type) {
+        local engines = AIEngineList(AIVehicle.VT_RAIL);
+        engines.Valuate(AIEngine.IsWagon);
+        engines.KeepValue(0);
+        engines.Valuate(AIEngine.CanRunOnRail, rail_type);
+        engines.KeepValue(1);
+        engines.Valuate(AIEngine.GetPower);
+        engines.Sort(AIList.SORT_BY_VALUE, false);
+        return engines.IsEmpty() ? null : engines.Begin();
+    }
+
+    function GetBestWagon(cargo_id, rail_type) {
+        local engines = AIEngineList(AIVehicle.VT_RAIL);
+        engines.Valuate(AIEngine.IsWagon);
+        engines.KeepValue(1);
+        engines.Valuate(AIEngine.CanRunOnRail, rail_type);
+        engines.KeepValue(1);
+        engines.Valuate(AIEngine.CanRefitCargo, cargo_id);
+        engines.KeepValue(1);
+        engines.Valuate(AIEngine.GetCapacity);
+        engines.Sort(AIList.SORT_BY_VALUE, false);
+        return engines.IsEmpty() ? null : engines.Begin();
+    }
+
+    function HasRivalStationNearby(center_tile, radius) {
+        local cx = AIMap.GetTileX(center_tile);
+        local cy = AIMap.GetTileY(center_tile);
+        for (local x = cx - radius; x <= cx + radius; x++) {
+            for (local y = cy - radius; y <= cy + radius; y++) {
+                local t = AIMap.GetTileIndex(x, y);
+                if (!AIMap.IsValidTile(t)) continue;
+                local owner = AITile.GetOwner(t);
+                if (owner != this.company_id && owner != AICompany.COMPANY_INVALID && AITile.IsStationTile(t)) return true;
+            }
+        }
+        return false;
+    }
+}

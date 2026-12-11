@@ -1,0 +1,229 @@
+﻿class RouteBuilder {
+    company_id = null;
+
+    constructor(comp_id) {
+        this.company_id = comp_id;
+    }
+
+    function BuildHQTownBusNetwork(hq_town_id) {
+        local town_name = AITown.GetName(hq_town_id);
+        local center = AITown.GetLocation(hq_town_id);
+        local cargo_id = this.GetPassengerCargoID();
+        if (cargo_id == null) return false;
+
+        AIRoad.SetCurrentRoadType(AIRoad.ROADTYPE_ROAD);
+
+        // Stop A: Uncovered road near town center
+        local stop_a = this.BuildUncoveredDriveThroughStop(center, 1, 7, null);
+        if (stop_a == null) {
+            AILog.Info("[HQ Bus] All central districts in " + town_name + " are already covered.");
+            return false;
+        }
+
+        // Stop B: Uncovered road at least 8 tiles away from Stop A so buses earn real fares
+        local stop_b = this.BuildUncoveredDriveThroughStop(center, 6, 16, stop_a);
+        if (stop_b == null) {
+            AILog.Warning("[HQ Bus] No distant uncovered district in " + town_name + ". Rolling back Stop A.");
+            AIRoad.RemoveRoadStation(stop_a);
+            return false;
+        }
+
+        local depot_tile = this.BuildDepotNear(stop_a);
+        if (depot_tile == null) depot_tile = this.BuildDepotNear(stop_b);
+        if (depot_tile == null) {
+            AILog.Warning("[HQ Bus] No flat depot tile in " + town_name + ". Rolling back stops.");
+            AIRoad.RemoveRoadStation(stop_a);
+            AIRoad.RemoveRoadStation(stop_b);
+            return false;
+        }
+
+        local engine_id = this.GetBestRoadEngine(cargo_id);
+        if (engine_id == null) return false;
+
+        // Launch 2 buses (balanced capacity without flooding streets)
+        local first_bus = null;
+        for (local i = 0; i < 2; i++) {
+            local bus = AIVehicle.BuildVehicle(depot_tile, engine_id);
+            if (!AIVehicle.IsValidVehicle(bus)) break;
+            if (first_bus == null) {
+                first_bus = bus;
+                AIOrder.AppendOrder(bus, stop_a, AIOrder.OF_NONE);
+                AIOrder.AppendOrder(bus, stop_b, AIOrder.OF_NONE);
+            } else {
+                AIOrder.ShareOrders(bus, first_bus);
+            }
+            AIVehicle.StartStopVehicle(bus);
+        }
+
+        AILog.Info("[HQ Bus] Launched 2 well-spaced buses in " + town_name + " (Dist: " + AIMap.DistanceManhattan(stop_a, stop_b) + " tiles)");
+        return true;
+    }
+
+    function BuildPiggybackBusRoute(town_id) {
+        local town_name = AITown.GetName(town_id);
+        local center = AITown.GetLocation(town_id);
+        local cargo_id = this.GetPassengerCargoID();
+        if (cargo_id == null) return false;
+
+        local rival_station_tile = this.FindRivalStationInTown(town_id);
+        if (rival_station_tile == null) return false;
+
+        AIRoad.SetCurrentRoadType(AIRoad.ROADTYPE_ROAD);
+
+        local stop_a = this.BuildUncoveredDriveThroughStop(rival_station_tile, 1, 5, null);
+        if (stop_a == null) return false;
+
+        local stop_b = this.BuildUncoveredDriveThroughStop(center, 7, 16, stop_a);
+        if (stop_b == null) {
+            AIRoad.RemoveRoadStation(stop_a);
+            return false;
+        }
+
+        local depot_tile = this.BuildDepotNear(stop_a);
+        if (depot_tile == null) depot_tile = this.BuildDepotNear(stop_b);
+        if (depot_tile == null) {
+            AIRoad.RemoveRoadStation(stop_a);
+            AIRoad.RemoveRoadStation(stop_b);
+            return false;
+        }
+
+        local engine_id = this.GetBestRoadEngine(cargo_id);
+        if (engine_id == null) return false;
+
+        local first_bus = null;
+        for (local i = 0; i < 2; i++) {
+            local bus = AIVehicle.BuildVehicle(depot_tile, engine_id);
+            if (!AIVehicle.IsValidVehicle(bus)) break;
+            if (first_bus == null) {
+                first_bus = bus;
+                AIOrder.AppendOrder(bus, stop_a, AIOrder.OF_NONE);
+                AIOrder.AppendOrder(bus, stop_b, AIOrder.OF_NONE);
+            } else {
+                AIOrder.ShareOrders(bus, first_bus);
+            }
+            AIVehicle.StartStopVehicle(bus);
+        }
+
+        AILog.Warning("[Poach] Launched 2 feeder buses into rival hub " + town_name);
+        return true;
+    }
+
+    // Finds a straight flat road tile NOT covered by our existing bus stops and >= 8 tiles from other_stop
+    function BuildUncoveredDriveThroughStop(center_tile, min_r, max_r, other_stop) {
+        local cx = AIMap.GetTileX(center_tile);
+        local cy = AIMap.GetTileY(center_tile);
+        local pass_id = this.GetPassengerCargoID();
+
+        for (local r = min_r; r <= max_r; r++) {
+            for (local x = cx - r; x <= cx + r; x++) {
+                for (local y = cy - r; y <= cy + r; y++) {
+                    local t = AIMap.GetTileIndex(x, y);
+                    if (!AIMap.IsValidTile(t) || !AIRoad.IsRoadTile(t)) continue;
+                    if (AITile.GetSlope(t) != AITile.SLOPE_FLAT) continue;
+                    if (AIRoad.GetNeighbourRoadCount(t) != 2) continue;
+
+                    // Enforce >= 8 tiles distance from partner stop so fares are profitable
+                    if (other_stop != null && AIMap.DistanceManhattan(t, other_stop) < 8) continue;
+
+                    // Skip if already within 6 tiles of any of our existing stations
+                    if (this.IsNearMyStation(t, 6)) continue;
+
+                    // Ensure actual passenger demand exists on this block
+                    if (AITile.GetCargoProduction(t, pass_id, 1, 1, 3) < 6) continue;
+
+                    local east = AIMap.GetTileIndex(x + 1, y);
+                    local west = AIMap.GetTileIndex(x - 1, y);
+                    local north = AIMap.GetTileIndex(x, y - 1);
+                    local south = AIMap.GetTileIndex(x, y + 1);
+
+                    if (AIRoad.IsRoadTile(east) && AIRoad.IsRoadTile(west)) {
+                        if (AIRoad.BuildDriveThroughRoadStation(t, east, AIRoad.ROADVEHTYPE_BUS, AIStation.STATION_NEW)) return t;
+                    }
+                    if (AIRoad.IsRoadTile(north) && AIRoad.IsRoadTile(south)) {
+                        if (AIRoad.BuildDriveThroughRoadStation(t, south, AIRoad.ROADVEHTYPE_BUS, AIStation.STATION_NEW)) return t;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    function IsNearMyStation(tile, min_dist) {
+        local stations = AIStationList(AIStation.STATION_ANY);
+        foreach (st_id, _ in stations) {
+            local st_loc = AIStation.GetLocation(st_id);
+            if (AIMap.DistanceManhattan(tile, st_loc) < min_dist) return true;
+        }
+        return false;
+    }
+
+    function BuildDepotNear(road_tile) {
+        local cx = AIMap.GetTileX(road_tile);
+        local cy = AIMap.GetTileY(road_tile);
+        for (local r = 1; r <= 4; r++) {
+            for (local x = cx - r; x <= cx + r; x++) {
+                for (local y = cy - r; y <= cy + r; y++) {
+                    local dep = AIMap.GetTileIndex(x, y);
+                    if (!AIMap.IsValidTile(dep) || !AITile.IsBuildable(dep) || AITile.GetSlope(dep) != AITile.SLOPE_FLAT) continue;
+
+                    local offsets = [[1,0], [-1,0], [0,1], [0,-1]];
+                    foreach (off in offsets) {
+                        local adj = AIMap.GetTileIndex(x + off[0], y + off[1]);
+                        if (AIMap.IsValidTile(adj) && AIRoad.IsRoadTile(adj)) {
+                            if (AIRoad.BuildRoadDepot(dep, adj)) {
+                                AIRoad.BuildRoad(dep, adj);
+                                return dep;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    function GetBestRoadEngine(cargo_id) {
+        local engines = AIEngineList(AIVehicle.VT_ROAD);
+        engines.Valuate(AIEngine.CanRefitCargo, cargo_id);
+        engines.KeepValue(1);
+        engines.Valuate(AIEngine.GetMaxSpeed);
+        engines.Sort(AIList.SORT_BY_VALUE, false);
+        return engines.IsEmpty() ? null : engines.Begin();
+    }
+
+    function GetPassengerCargoID() {
+        local cargos = AICargoList();
+        cargos.Valuate(AICargo.HasCargoClass, AICargo.CC_PASSENGERS);
+        cargos.KeepValue(1);
+        return cargos.IsEmpty() ? null : cargos.Begin();
+    }
+
+    function FindRivalStationInTown(town_id) {
+        local center = AITown.GetLocation(town_id);
+        local cx = AIMap.GetTileX(center);
+        local cy = AIMap.GetTileY(center);
+        for (local x = cx - 12; x <= cx + 12; x++) {
+            for (local y = cy - 12; y <= cy + 12; y++) {
+                local t = AIMap.GetTileIndex(x, y);
+                if (!AIMap.IsValidTile(t)) continue;
+                local owner = AITile.GetOwner(t);
+                if (owner != this.company_id && owner != AICompany.COMPANY_INVALID && AITile.IsStationTile(t)) return t;
+            }
+        }
+        return null;
+    }
+
+    function IsAreaOccupied(center_tile, radius) {
+        local cx = AIMap.GetTileX(center_tile);
+        local cy = AIMap.GetTileY(center_tile);
+        for (local x = cx - radius; x <= cx + radius; x++) {
+            for (local y = cy - radius; y <= cy + radius; y++) {
+                local t = AIMap.GetTileIndex(x, y);
+                if (!AIMap.IsValidTile(t)) continue;
+                local owner = AITile.GetOwner(t);
+                if (owner != this.company_id && owner != AICompany.COMPANY_INVALID) return true;
+            }
+        }
+        return false;
+    }
+}
