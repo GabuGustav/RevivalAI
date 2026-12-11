@@ -169,6 +169,7 @@ class RailBuilder {
             // Freight full-load is only valid at the producing endpoint.
             // The receiving station may not generate the cargo being hauled.
             local origin_order_flags = (full_load && tr == 0) ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE;
+            local destination_order_flags = (full_load && tr == 1) ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE;
             local train = AIVehicle.BuildVehicle(depot, loco_id);
             if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed at endpoint " + tr + "."); break; }
             local wagon_count = 0;
@@ -183,7 +184,7 @@ class RailBuilder {
             }
             if (wagon_count == 0 ||
                 !AIOrder.AppendOrder(train, origin_tile, origin_order_flags) ||
-                !AIOrder.AppendOrder(train, destination_tile, AIOrder.OF_NONE) ||
+                !AIOrder.AppendOrder(train, destination_tile, destination_order_flags) ||
                 !AIVehicle.StartStopVehicle(train)) {
                 AILog.Warning("[Rail] Train failed consist/order/start validation at endpoint " + tr + ".");
                 if (AIVehicle.GetNumWagons(train) > 0) AIVehicle.SellWagonChain(train, 0);
