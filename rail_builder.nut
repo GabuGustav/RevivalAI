@@ -249,7 +249,17 @@ class RailBuilder {
     }
 
     function BuildTrackedRail(from, tile, to, job_id) {
-        if (AIRail.AreTilesConnected(from, tile, to)) return true;
+        if (AIRail.AreTilesConnected(from, tile, to)) {
+            // Never silently route over another company's railway. Even if a
+            // pathfinder returns an existing connection, this builder only
+            // reuses track owned by this company; shared-track rights are not
+            // assumed by the route planner.
+            if (AITile.GetOwner(tile) != this.company_id) {
+                AILog.Warning("[Rail] Existing connected track is not company-owned; rejecting this route segment.");
+                return false;
+            }
+            return true;
+        }
         if (!AIRail.BuildRail(from, tile, to)) return false;
         this.RecordBuildStep(job_id, { kind = "rail", from = from, tile = tile, to = to });
         return true;
