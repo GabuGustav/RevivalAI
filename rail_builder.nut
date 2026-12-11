@@ -166,6 +166,9 @@ class RailBuilder {
             local depot = (tr == 0) ? st_a.depot : st_b.depot2;
             local origin_tile = (tr == 0) ? st_a.tile : st_b.tile;
             local destination_tile = (tr == 0) ? st_b.tile : st_a.tile;
+            // Freight full-load is only valid at the producing endpoint.
+            // The receiving station may not generate the cargo being hauled.
+            local origin_order_flags = (full_load && tr == 0) ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE;
             local train = AIVehicle.BuildVehicle(depot, loco_id);
             if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed at endpoint " + tr + "."); break; }
             local wagon_count = 0;
@@ -179,7 +182,7 @@ class RailBuilder {
                 wagon_count++;
             }
             if (wagon_count == 0 ||
-                !AIOrder.AppendOrder(train, origin_tile, full_load ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE) ||
+                !AIOrder.AppendOrder(train, origin_tile, origin_order_flags) ||
                 !AIOrder.AppendOrder(train, destination_tile, AIOrder.OF_NONE) ||
                 !AIVehicle.StartStopVehicle(train)) {
                 AILog.Warning("[Rail] Train failed consist/order/start validation at endpoint " + tr + ".");
@@ -232,7 +235,7 @@ class RailBuilder {
             AILog.Warning("[Rail] Track, bridge, tunnel or signal placement failed."); return false;
         }
         // One depot per corridor gives each shuttle a deterministic platform
-        // and avoids both trains entering the same one-way throat.
+        // and prevents both trains from being commissioned onto the same track.
         if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1) ||
             !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1) ||
             !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) {
