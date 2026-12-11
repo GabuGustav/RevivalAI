@@ -10,6 +10,7 @@ The first paired-corridor implementation built one-way PBS signals on both corri
 - Build one depot at endpoint A beside platform 1 and one depot at endpoint B beside platform 2.
 - Commission the A-side train with A then B orders.
 - Commission the B-side train with B then A orders.
+- For freight, apply full-load orders at the producer station for both shuttles; never make the consumer-side origin wait for cargo it cannot produce.
 - Use normal PBS signals (`SIGNALTYPE_PBS`) on both corridors. These are bidirectional path signals; `SIGNALTYPE_PBS_ONEWAY` is specifically the no-entry/one-way variant.
 - Each train reverses at its terminal station and returns over its assigned corridor. This avoids a platform crossover and keeps the two shuttles isolated.
 - Include both depots and their throat connections in the complete AITestMode/AIAccounting dry-run.
