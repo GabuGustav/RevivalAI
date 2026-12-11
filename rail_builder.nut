@@ -173,8 +173,6 @@ class RailBuilder {
         }
         if (job_id != null) this.company_state.SetConstructionPhase(job_id, "commissioning");
 
-
-        local st_b = candidate.st_b;
         local launched = 0;
         local launched_vehicles = [];
         for (local tr = 0; tr < 2; tr++) {
@@ -234,7 +232,7 @@ class RailBuilder {
         if (job_id != null) {
             this.company_state.CompleteConstruction(job_id, launched == 2,
                 launched == 2 ? "Both corridor shuttles commissioned." : "Infrastructure built but paired train service is incomplete.",
-                false);
+                null);
         }
         return true;
     }
@@ -373,7 +371,7 @@ class RailBuilder {
         return path;
     }
 
-    function LayPathWithSignals(path, start_exit_tile, end_exit_tile, place_signals) {
+    function LayPathWithSignals(path, start_exit_tile, end_exit_tile, place_signals, job_id = null) {
         local nodes = [];
         local cur = path;
         while (cur != null) {
@@ -394,21 +392,25 @@ class RailBuilder {
             local next = seq[i + 1];
 
             if (AIMap.DistanceManhattan(prev, curr) == 1 && AIMap.DistanceManhattan(curr, next) == 1) {
-                if (!AIRail.BuildRail(prev, curr, next)) return false;
+                if (!this.BuildTrackedRail(prev, curr, next, job_id)) return false;
 
                 if (place_signals && (i % 6 == 0) && !AIRail.IsRailStationTile(curr) &&
-                    !AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {
+                    !AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr) &&
+                    AIRail.GetSignalType(curr, next) == AIRail.SIGNALTYPE_NONE) {
                     if (!AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS)) return false;
+                    this.RecordBuildStep(job_id, { kind = "signal", tile = curr, front = next });
                 }
             } else if (AIMap.DistanceManhattan(curr, next) > 1) {
                 if (!AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {
                     if (AITunnel.GetOtherTunnelEnd(curr) == next) {
                         if (!AITunnel.BuildTunnel(AIVehicle.VT_RAIL, curr)) return false;
+                        this.RecordBuildStep(job_id, { kind = "tunnel", tile = curr });
                     } else {
                         local bridges = AIBridgeList_Length(AIMap.DistanceManhattan(curr, next) + 1);
                         bridges.Valuate(AIBridge.GetMaxSpeed);
                         bridges.Sort(AIList.SORT_BY_VALUE, false);
                         if (bridges.IsEmpty() || !AIBridge.BuildBridge(AIVehicle.VT_RAIL, bridges.Begin(), curr, next)) return false;
+                        this.RecordBuildStep(job_id, { kind = "bridge", tile = curr });
                     }
                 }
             }
@@ -471,6 +473,8 @@ class RailBuilder {
         local start_y = (d.dy == -1) ? (y - 2) : y;
         local st_tile = AIMap.GetTileIndex(start_x, start_y);
         if (!AIMap.IsValidTile(st_tile)) return null;
+        local st_tile2 = AIMap.GetTileIndex(start_x + (is_x ? 2 : 1), start_y + (is_x ? 1 : 2));
+        if (!AIMap.IsValidTile(st_tile2)) return null;
 
         // Check all 5 tiles along exit direction (3 station + exit + lead) across 2 platforms
         for (local step = 0; step < 5; step++) {
@@ -511,6 +515,7 @@ class RailBuilder {
             num_plat = 2,
             plat_len = 3,
             tile = st_tile,
+            tile2 = st_tile2,
             prev1 = AIMap.GetTileIndex(x + (d.dx * 2), y + (d.dy * 2)),
             exit1 = AIMap.GetTileIndex(exit1_x, exit1_y),
             lead1 = AIMap.GetTileIndex(x + (d.dx * 4), y + (d.dy * 4)),
