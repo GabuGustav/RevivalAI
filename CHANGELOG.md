@@ -11,7 +11,7 @@
 ### Changed
 - Rail shuttles now start from opposite endpoint depots on their assigned parallel platforms; each corridor uses bidirectional PBS signals so trains can reverse at terminal stations and return without requiring a platform crossover. Freight full-load orders are applied at the producing station on both shuttle directions, and route state requires both primary trains before marking the service operational.
 - Road builders verify vehicle purchase, orders and startup; failed bus routes clean up stations and depots.
-- Rail builders validate and cost station throats, tracks, bridges/tunnels, signals and depot access before building; return paths avoid outbound corridor tiles.
+- Rail builders validate and cost station throats, tracks, bridges/tunnels, signals and depot access before building; return paths avoid outbound corridor tiles, and existing connected track is reused only when company-owned.
 - Rail investment now checks estimated infrastructure and train purchase costs against cash plus the emergency reserve.
 - Rail type selection now affects future construction only instead of converting the entire map.
 - Air builders verify aircraft orders/startup and clean up failed aircraft routes.
