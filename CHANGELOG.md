@@ -21,8 +21,8 @@
 - AI metadata version incremented to 3.
 
 ### Known limitations
-- Failed real rail construction can leave partial infrastructure; post-crash asset cleanup is not automatic; interrupted jobs are retained for manual recovery.
+- Failed rail infrastructure builds use best-effort reverse-order rollback. If rollback is incomplete, or the AI is interrupted mid-build, the asset ledger is retained for manual recovery; post-crash demolition is intentionally not automatic.
 - Rail station footprints remain flat-land-only; automated terrain shaping and four-track capacity expansion are not yet implemented.
-- Builders do not yet register verified station IDs into the route registry.
+- Road and air builders do not yet register verified station IDs into the route registry.
 - Route profitability and per-vehicle profit sampling are not yet used for investment or replacement decisions.
 - Static CI does not compile Squirrel against OpenTTD or simulate gameplay.
