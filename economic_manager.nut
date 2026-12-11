@@ -1,6 +1,6 @@
 /*
- * Reserve-first finance policy. Routine expansion is funded from cash, not
- * automatic borrowing to an arbitrary balance target.
+ * Liquidity policy: retain an emergency reserve while maintaining enough
+ * working capital for planned expansion. Borrowing is capped by the configured ceiling.
  */
 class RevivalEconomicManager {
     company_id = null;
@@ -54,4 +54,5 @@ class RevivalEconomicManager {
                 AILog.Info("[Finance] Repaid " + repayable + " from surplus above expansion capital.");
             }
         }
-    }}
+    }
+}
