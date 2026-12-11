@@ -48,6 +48,7 @@ class RevivalAI extends AIController {
         AICompany.SetAutoRenewMonths(-6);
         AICompany.SetAutoRenewMoney(100000);
         this.PickAndBuildHQ();
+        this.state.AuditInterruptedConstruction();
         this.routes.Audit();
         AILog.Info("[Startup] RevivalAI v3 online.");
         while (true) {
