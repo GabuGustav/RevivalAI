@@ -17,6 +17,20 @@ class RevivalRouteManager {
                 profit += AIVehicle.GetProfitLastYear(vehicle_id);
                 sampled = true;
             }
+            if (route.mode == "air" && "stations" in route && typeof(route.stations) == "array") {
+                // Vehicle profit excludes airport infrastructure maintenance.
+                // Include both endpoints so air-route profitability reflects
+                // the fixed annual cost of keeping the airport pair open.
+                foreach (station_id in route.stations) {
+                    if (!AIStation.IsValidStation(station_id)) continue;
+                    local airport_tile = AIStation.GetLocation(station_id);
+                    if (!AITile.IsStationTile(airport_tile)) continue;
+                    local airport_type = AIAirport.GetAirportType(airport_tile);
+                    if (AIAirport.IsAirportInformationAvailable(airport_type))
+                        profit -= AIAirport.GetMonthlyMaintenanceCost(airport_type) * 12;
+                }
+                sampled = true;
+            }
             if (sampled) route.profit_last_year = profit;
         }
     }
