@@ -77,7 +77,9 @@ class RevivalCompanyState {
                     if (AIVehicle.IsValidVehicle(vehicle_id) && AIVehicle.IsPrimaryVehicle(vehicle_id))
                         route_vehicles.append(vehicle_id);
                 }
-                if (route_vehicles.len() == 0) {
+                local expected_vehicles = ("expected_vehicles" in route && typeof(route.expected_vehicles) == "integer")
+                    ? route.expected_vehicles : 1;
+                if (route_vehicles.len() < expected_vehicles) {
                     missing_asset = true;
                 } else {
                     route.vehicles = route_vehicles;
@@ -94,12 +96,13 @@ class RevivalCompanyState {
         }
     }
 
-    function RegisterRoute(mode, origin, destination, station_ids, vehicle_ids) {
+    function RegisterRoute(mode, origin, destination, station_ids, vehicle_ids, expected_vehicles = 1) {
         if (typeof(station_ids) != "array" || typeof(vehicle_ids) != "array") return null;
         local route_id = this.next_route_id++;
         this.routes.append({
             id = route_id, mode = mode, origin = origin, destination = destination,
-            stations = station_ids, vehicles = vehicle_ids, status = "unverified", profit_last_year = 0
+            stations = station_ids, vehicles = vehicle_ids, expected_vehicles = expected_vehicles,
+            status = "unverified", profit_last_year = 0
         });
         return route_id;
     }
