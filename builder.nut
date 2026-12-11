@@ -1,8 +1,10 @@
 ﻿class RouteBuilder {
     company_id = null;
+    company_state = null;
 
-    constructor(comp_id) {
+    constructor(comp_id, state = null) {
         this.company_id = comp_id;
+        this.company_state = state;
     }
 
     function BuildHQTownBusNetwork(hq_town_id) {
@@ -43,11 +45,13 @@
             AILog.Warning("[HQ Bus] No compatible bus engine; rolled back route infrastructure.");
             return false;
         }
-        if (!this.LaunchBusPair(depot_tile, engine_id, stop_a, stop_b)) {
+        local buses = this.LaunchBusPair(depot_tile, engine_id, stop_a, stop_b);
+        if (buses == null || buses.len() == 0) {
             AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
             AILog.Warning("[HQ Bus] No bus entered service; rolled back route infrastructure.");
             return false;
         }
+        this.RegisterRoadRoute(hq_town_id, hq_town_id, stop_a, stop_b, buses);
         AILog.Info("[HQ Bus] Route operational in " + town_name + " (Dist: " + AIMap.DistanceManhattan(stop_a, stop_b) + " tiles).");
         return true;
     }
@@ -85,11 +89,13 @@
             AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
             return false;
         }
-        if (!this.LaunchBusPair(depot_tile, engine_id, stop_a, stop_b)) {
+        local buses = this.LaunchBusPair(depot_tile, engine_id, stop_a, stop_b);
+        if (buses == null || buses.len() == 0) {
             AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
             AILog.Warning("[Poach] No feeder bus entered service; rolled back route infrastructure.");
             return false;
         }
+        this.RegisterRoadRoute(town_id, town_id, stop_a, stop_b, buses);
         AILog.Warning("[Poach] Feeder bus route operational in rival hub " + town_name);
         return true;
     }
@@ -169,24 +175,40 @@
     }
 
     function LaunchBusPair(depot_tile, engine_id, stop_a, stop_b) {
+        local launched = [];
         local first = AIVehicle.BuildVehicle(depot_tile, engine_id);
-        if (!AIVehicle.IsValidVehicle(first)) return false;
+        if (!AIVehicle.IsValidVehicle(first)) return null;
         if (!AIOrder.AppendOrder(first, stop_a, AIOrder.OF_NONE) ||
             !AIOrder.AppendOrder(first, stop_b, AIOrder.OF_NONE) ||
             !AIVehicle.StartStopVehicle(first)) {
             AIVehicle.SellVehicle(first);
-            return false;
+            return null;
         }
+        launched.append(first);
         local second = AIVehicle.BuildVehicle(depot_tile, engine_id);
         if (AIVehicle.IsValidVehicle(second)) {
             if (!AIOrder.ShareOrders(second, first) || !AIVehicle.StartStopVehicle(second)) {
                 AILog.Warning("[Road] Second bus failed to enter service; retaining first bus.");
                 AIVehicle.SellVehicle(second);
+            } else {
+                launched.append(second);
             }
         } else {
             AILog.Warning("[Road] Second bus purchase failed; continuing with one bus.");
         }
-        return true;
+        return launched;
+    }
+
+    function RegisterRoadRoute(origin, destination, stop_a, stop_b, vehicles) {
+        if (this.company_state == null) return;
+        local station_a = AIStation.GetStationID(stop_a);
+        local station_b = AIStation.GetStationID(stop_b);
+        if (!AIStation.IsValidStation(station_a) || !AIStation.IsValidStation(station_b)) {
+            AILog.Warning("[Road] Service started but station IDs could not be verified; route registry skipped.");
+            return;
+        }
+        local route_id = this.company_state.RegisterRoute("road", origin, destination, [station_a, station_b], vehicles);
+        if (route_id != null) this.company_state.SetRouteStatus(route_id, "operational");
     }
 
     function GetBestRoadEngine(cargo_id) {

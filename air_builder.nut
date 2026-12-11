@@ -1,8 +1,10 @@
 ﻿class AirBuilder {
     company_id = null;
+    company_state = null;
 
-    constructor(comp_id) {
+    constructor(comp_id, state = null) {
         this.company_id = comp_id;
+        this.company_state = state;
     }
 
     function BuildAirportPair(hq_town_id, avoid_competitors) {
@@ -74,6 +76,16 @@
                 AIAirport.RemoveAirport(site_a);
                 AIAirport.RemoveAirport(site_b);
                 return false;
+            }
+            if (this.company_state != null) {
+                local station_a = AIStation.GetStationID(site_a);
+                local station_b = AIStation.GetStationID(site_b);
+                if (AIStation.IsValidStation(station_a) && AIStation.IsValidStation(station_b)) {
+                    local route_id = this.company_state.RegisterRoute("air", hq_town_id, dest_town, [station_a, station_b], [plane]);
+                    if (route_id != null) this.company_state.SetRouteStatus(route_id, "operational");
+                } else {
+                    AILog.Warning("[Air] Aircraft is running but airport station IDs could not be verified.");
+                }
             }
             AILog.Info("[Air] Service launched: " + AIEngine.GetName(plane_id) + " (" + AITown.GetName(hq_town_id) + " <-> " + AITown.GetName(dest_town) + ")");
             return true;

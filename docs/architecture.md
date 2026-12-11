@@ -35,7 +35,7 @@ The economic manager uses a reserve-first policy: no routine borrowing to reach 
 
 The market analyzer scores passenger-town piggyback opportunities using population and distance, requiring rival-station presence. Rail and air builders retain their own candidate discovery. Expected revenue, running cost, payback period, utilization and cargo forecasts are not yet modeled.
 
-The fleet manager provides live vehicle counts by transport type. Profit sampling, replacement, retirement and capacity balancing remain future extensions.
+The route manager samples the previous-year profit of registered primary vehicles and stores a route-level total. The fleet manager provides live vehicle counts and aggregate previous-year profit/unprofitable-vehicle counts. Automated replacement, retirement, capacity balancing and ROI-based investment selection remain future extensions.
 
 ## Rail type policy
 Map-wide rail conversion could affect unrelated or rival track and has no reliable cost estimate. The revised policy selects the fastest available rail type for new construction after the balance threshold. Existing rail remains untouched.

@@ -18,10 +18,10 @@ class RevivalAI extends AIController {
 
     constructor() {
         this.company_id = AICompany.ResolveCompanyID(AICompany.COMPANY_SELF);
-        this.builder = RouteBuilder(this.company_id);
-        this.rail_builder = RailBuilder(this.company_id);
-        this.air_builder = AirBuilder(this.company_id);
         this.state = RevivalCompanyState(this.company_id);
+        this.builder = RouteBuilder(this.company_id, this.state);
+        this.rail_builder = RailBuilder(this.company_id, this.state);
+        this.air_builder = AirBuilder(this.company_id, this.state);
         this.economy = RevivalEconomicManager(this.company_id);
         this.market = RevivalMarketAnalyzer(this.company_id);
         this.strategy = RevivalStrategyManager();

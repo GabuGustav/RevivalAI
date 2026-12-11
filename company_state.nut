@@ -83,7 +83,7 @@ class RevivalCompanyState {
         local route_id = this.next_route_id++;
         this.routes.append({
             id = route_id, mode = mode, origin = origin, destination = destination,
-            stations = station_ids, vehicles = vehicle_ids, status = "unverified"
+            stations = station_ids, vehicles = vehicle_ids, status = "unverified", profit_last_year = 0
         });
         return route_id;
     }

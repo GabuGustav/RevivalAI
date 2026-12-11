@@ -1,9 +1,11 @@
 ﻿class RailBuilder {
     company_id = null;
+    company_state = null;
     current_rail_type = null;
 
-    constructor(comp_id) {
+    constructor(comp_id, state = null) {
         this.company_id = comp_id;
+        this.company_state = state;
     }
 
     function GetCheapestRailType() {
@@ -66,7 +68,7 @@
             if (st_b == null) continue;
 
             AILog.Info("[Rail] Testing multi-orientation double-track: " + AITown.GetName(hq_town_id) + " (" + st_a.label + ") <-> " + AITown.GetName(dest_town) + " (" + st_b.label + ")");
-            if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, pass_id, loco_id, wagon_id, false)) {
+            if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, pass_id, loco_id, wagon_id, false, hq_town_id, dest_town)) {
                 return true;
             }
         }
@@ -118,7 +120,7 @@
                     if (st_b == null) continue;
 
                     AILog.Info("[Rail] Testing freight railway: " + AIIndustry.GetName(prod_id) + " -> " + AIIndustry.GetName(cons_id));
-                    if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, true)) {
+                    if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, true, prod_id, cons_id)) {
                         return true;
                     }
                 }
@@ -127,7 +129,7 @@
         return false;
     }
 
-    function BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, full_load) {
+    function BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, full_load, origin_ref = null, destination_ref = null) {
         local path1 = this.FindRailPath(st_a.lead1, st_a.exit1, st_b.lead1, st_b.exit1, []);
         if (typeof(path1) != "instance") { AILog.Warning("[Rail] Outbound route blocked."); return false; }
         local path2 = this.FindRailPath(st_b.lead2, st_b.exit2, st_a.lead2, st_a.exit2, []);
@@ -174,6 +176,7 @@
         }
 
         local launched = 0;
+        local launched_vehicles = [];
         for (local tr = 0; tr < 2; tr++) {
             local train = AIVehicle.BuildVehicle(st_a.depot, loco_id);
             if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed."); break; }
@@ -181,7 +184,9 @@
             for (local w = 0; w < 4; w++) {
                 local wagon = AIVehicle.BuildVehicle(st_a.depot, wagon_id);
                 if (!AIVehicle.IsValidVehicle(wagon)) break;
-                if (!AIVehicle.RefitVehicle(wagon, cargo_id) || !AIVehicle.MoveWagon(wagon, 0, train, w)) {
+                // MoveWagon uses -1 to attach the first wagon, then the index of
+                // the current last wagon to append subsequent wagons.
+                if (!AIVehicle.RefitVehicle(wagon, cargo_id) || !AIVehicle.MoveWagon(wagon, 0, train, wagon_count - 1)) {
                     AIVehicle.SellVehicle(wagon);
                     continue;
                 }
@@ -196,10 +201,22 @@
                 continue;
             }
             launched++;
+            launched_vehicles.append(train);
         }
         if (launched == 0) {
             AILog.Warning("[Rail] Infrastructure exists but no train entered service; route is not successful.");
             return false;
+        }
+        if (this.company_state != null) {
+            local station_a = AIStation.GetStationID(st_a.tile);
+            local station_b = AIStation.GetStationID(st_b.tile);
+            if (AIStation.IsValidStation(station_a) && AIStation.IsValidStation(station_b)) {
+                local route_id = this.company_state.RegisterRoute("rail", origin_ref, destination_ref,
+                    [station_a, station_b], launched_vehicles);
+                if (route_id != null) this.company_state.SetRouteStatus(route_id, "operational");
+            } else {
+                AILog.Warning("[Rail] Trains are running but station IDs could not be verified; route registry skipped.");
+            }
         }
         AILog.Info("[Rail] Service launched with " + launched + " train(s) on " + st_a.label + " <-> " + st_b.label + ".");
         return true;
