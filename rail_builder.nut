@@ -210,6 +210,7 @@ class RailBuilder {
             launched++;
             launched_vehicles.append(train);
         }
+        local route_registered = false;
         if (this.company_state != null) {
             local station_a = AIStation.GetStationID(st_a.tile);
             local station_b = AIStation.GetStationID(st_b.tile);
@@ -217,21 +218,24 @@ class RailBuilder {
                 local route_id = this.company_state.RegisterRoute("rail", origin_ref, destination_ref,
                     [station_a, station_b], launched_vehicles, 2);
                 if (route_id != null) {
+                    route_registered = true;
                     this.company_state.SetRouteStatus(route_id, launched == 2 ? "operational" : "needs_attention");
                 }
             } else {
                 AILog.Warning("[Rail] Infrastructure exists but station IDs could not be verified; route registry skipped.");
             }
         }
-        if (launched != 2) {
+        local fully_commissioned = (launched == 2 && (this.company_state == null || route_registered));
+        if (launched != 2 || !route_registered) {
             AILog.Warning("[Rail] Infrastructure was built, but only " + launched +
                 " of 2 required corridor trains entered service. Route recorded for attention; duplicate expansion suppressed.");
         } else {
             AILog.Info("[Rail] Both directional corridor shuttles launched on " + st_a.label + " <-> " + st_b.label + ".");
         }
         if (job_id != null) {
-            this.company_state.CompleteConstruction(job_id, launched == 2,
-                launched == 2 ? "Both corridor shuttles commissioned." : "Infrastructure built but paired train service is incomplete.",
+            this.company_state.CompleteConstruction(job_id, fully_commissioned,
+                fully_commissioned ? "Both corridor shuttles commissioned and route registered." :
+                    "Infrastructure built but paired train service or route registration is incomplete.",
                 null);
         }
         return true;
