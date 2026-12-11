@@ -27,8 +27,8 @@ Replace first-valid-site / independently routed double track with a candidate pl
 - AITestMode validates commands and AIAccounting measures their estimated command costs. This is an estimate, not a guarantee that later real commands will succeed.
 - A failed real build can still leave partial stations or track. The current AI API does not provide a transaction rollback for a whole route; recovery journaling and cleanup remain required.
 - The standard RailPathFinder can plan bridges and tunnels. This milestone does not yet generate terraforming alternatives. Station footprints remain flat-land-only; terrain shaping needs its own candidate planner and complete test-mode validation because AITile.LevelTiles may partially modify an area even when it reports success.
-- The candidate search currently selects a double-track layout: one independent corridor per direction. It compares alternative station sites and corridor geometries; it does not yet build four-track capacity expansions.
-- Signals remain spaced at six path tiles and use one-way PBS signals. Signal topology and direction must be checked in OpenTTD runtime tests.
+- The candidate search currently selects a double-track layout: two independent bidirectional shuttle corridors, each assigned to one train. It compares alternative station sites and corridor geometries; it does not yet build four-track capacity expansions.
+- Signals remain spaced at six path tiles and use bidirectional PBS signals. Each parallel corridor is assigned to a shuttle launched from its own endpoint depot; the train orders are reversed between endpoints so the two trains return on their respective corridors. Terminal reversal and signal reservations still require OpenTTD runtime verification.
 
 ## Validation still required
 
