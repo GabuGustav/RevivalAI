@@ -226,9 +226,11 @@ class RailBuilder {
             }
         }
         local fully_commissioned = (launched == 2 && (this.company_state == null || route_registered));
-        if (launched != 2 || !route_registered) {
+        if (launched != 2) {
             AILog.Warning("[Rail] Infrastructure was built, but only " + launched +
                 " of 2 required corridor trains entered service. Route recorded for attention; duplicate expansion suppressed.");
+        } else if (this.company_state != null && !route_registered) {
+            AILog.Warning("[Rail] Both shuttles launched, but the route could not be registered; recovery record retained.");
         } else {
             AILog.Info("[Rail] Both directional corridor shuttles launched on " + st_a.label + " <-> " + st_b.label + ".");
         }
