@@ -57,6 +57,7 @@ class RevivalAI extends AIController {
             this.ScanForProvocations();
             this.ExecuteStrategy();
             this.routes.Audit();
+            this.air_builder.ManageUnprofitableRoutes(this.state);
             this.fleet.Refresh();
             this.Sleep(100);
         }
