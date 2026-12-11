@@ -19,19 +19,19 @@ class RevivalAI extends AIInfo {
             name = "use_road",
             description = "Allow passenger and feeder bus construction",
             default_value = 1,
-            min_value = 0, max_value = 1, step_size = 1, flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
+            flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
         });
         AddSetting({
             name = "use_air",
             description = "Allow airport and aircraft construction",
             default_value = 1,
-            min_value = 0, max_value = 1, step_size = 1, flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
+            flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
         });
         AddSetting({
             name = "use_rail",
             description = "Allow passenger and freight railway construction",
             default_value = 1,
-            min_value = 0, max_value = 1, step_size = 1, flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
+            flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
         });
         AddSetting({
             name = "retaliation_radius",
