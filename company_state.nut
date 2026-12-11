@@ -53,9 +53,11 @@ class RevivalCompanyState {
         this.known_vehicles = live_vehicles;
 
         foreach (route in this.routes) {
-            if (typeof(route) != "table" || !("status" in route) || route.status != "operational") continue;
+            if (typeof(route) != "table" || !("status" in route) || route.status != "operational" && route.status != "needs_attention") continue;
             local missing_asset = false;
-            if ("stations" in route && typeof(route.stations) == "array") {
+            if (!("stations" in route) || typeof(route.stations) != "array" || route.stations.len() < 2) {
+                missing_asset = true;
+            } else {
                 foreach (station_id in route.stations) {
                     if (!this.Contains(live_stations, station_id)) {
                         missing_asset = true;
@@ -63,17 +65,31 @@ class RevivalCompanyState {
                     }
                 }
             }
-            if (!missing_asset && "vehicles" in route && typeof(route.vehicles) == "array") {
-                foreach (vehicle_id in route.vehicles) {
-                    if (!this.Contains(live_vehicles, vehicle_id)) {
-                        missing_asset = true;
-                        break;
-                    }
+
+            // Rebuild vehicle membership from the route's two station orders.
+            // This also follows automatic vehicle renewal, which can replace IDs.
+            if (!missing_asset) {
+                local first_station_vehicles = AIVehicleList_Station(route.stations[0]);
+                local second_station_vehicles = AIVehicleList_Station(route.stations[1]);
+                first_station_vehicles.KeepList(second_station_vehicles);
+                local route_vehicles = [];
+                foreach (vehicle_id, _ in first_station_vehicles) {
+                    if (AIVehicle.IsValidVehicle(vehicle_id) && AIVehicle.IsPrimaryVehicle(vehicle_id))
+                        route_vehicles.append(vehicle_id);
+                }
+                if (route_vehicles.len() == 0) {
+                    missing_asset = true;
+                } else {
+                    route.vehicles = route_vehicles;
                 }
             }
+
             if (missing_asset) {
+                if (route.status != "needs_attention")
+                    AILog.Warning("[State] Route " + route.id + " lost a station or active service vehicle.");
                 route.status = "needs_attention";
-                AILog.Warning("[State] Route " + route.id + " references missing infrastructure or vehicles.");
+            } else {
+                route.status = "operational";
             }
         }
     }
