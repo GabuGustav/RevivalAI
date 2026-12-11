@@ -17,6 +17,7 @@
 - Air builders verify aircraft orders/startup and clean up failed aircraft routes.
 - Finance protects an emergency reserve and avoids routine borrowing to a fixed cash target. A loss-making vehicle no longer freezes expansion across every transport mode.
 - Airport/aircraft combinations are ranked by passenger capacity relative to aircraft running cost, purchase cost and airport maintenance instead of choosing the fastest plane and first available airport type.
+- Air-route profitability includes the maintenance cost of both airports. Routes losing more than 1,000,000 per year are retired: the aircraft is sent to its hangar, sold, and the unused airports are removed.
 - Transport modes can be enabled or disabled independently in AI settings; rail pathfinding runs on a scheduled scan instead of repeating expensive searches every strategy tick.
 - Freight rail station discovery now treats any positive producer count as valid; the documented 8-unit minimum remains for cargo acceptance.
 - Strategy heartbeat and rail discovery logs expose fleet profitability, mode settings, budget gates and common station-site failures.
@@ -28,5 +29,5 @@
 - Failed rail infrastructure builds use best-effort reverse-order rollback. If rollback is incomplete, or the AI is interrupted mid-build, the asset ledger is retained for manual recovery; post-crash demolition is intentionally not automatic.
 - Rail station footprints remain flat-land-only; automated terrain shaping and four-track capacity expansion are not yet implemented.
 - Road and air builders do not yet register verified station IDs into the route registry.
-- Route profitability and per-vehicle profit sampling are not yet used for investment or replacement decisions.
+- Full ROI forecasting and capacity optimization are not implemented. Air routes have a loss-retirement safeguard; road and rail routes do not yet have equivalent automated retirement policies.
 - Static CI does not compile Squirrel against OpenTTD or simulate gameplay.
