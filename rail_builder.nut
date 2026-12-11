@@ -49,8 +49,12 @@ class RailBuilder {
 
         local loco_id = this.GetBestLocomotive(this.current_rail_type);
         local wagon_id = this.GetBestWagon(pass_id, this.current_rail_type);
-        if (loco_id == null || wagon_id == null) return false;
+        if (loco_id == null || wagon_id == null) {
+            AILog.Warning("[Rail] Passenger scan blocked: no compatible locomotive or passenger wagon.");
+            return false;
+        }
 
+        AILog.Info("[Rail] Scanning passenger connections from " + AITown.GetName(hq_town_id) + ".");
         local hq_loc = AITown.GetLocation(hq_town_id);
         local towns = AITownList();
         towns.Valuate(AITown.GetDistanceManhattanToTile, hq_loc);
@@ -64,15 +68,22 @@ class RailBuilder {
             if (avoid_competitors && this.HasRivalStationNearby(dest_loc, 10)) continue;
 
             local sites_a = this.FindStationSiteCandidates(hq_loc, dest_loc, pass_id, true, hq_town_id, 4);
-            if (sites_a.len() == 0) continue;
+            if (sites_a.len() == 0) {
+                AILog.Info("[Rail] No valid passenger station footprint in origin town " + AITown.GetName(hq_town_id) + ".");
+                continue;
+            }
             local sites_b = this.FindStationSiteCandidates(dest_loc, hq_loc, pass_id, true, dest_town, 4);
-            if (sites_b.len() == 0) continue;
+            if (sites_b.len() == 0) {
+                AILog.Info("[Rail] No valid passenger station footprint in destination town " + AITown.GetName(dest_town) + ".");
+                continue;
+            }
 
             AILog.Info("[Rail] Comparing " + (sites_a.len() * sites_b.len()) + " station/approach combinations for " + AITown.GetName(hq_town_id) + " <-> " + AITown.GetName(dest_town) + ".");
             if (this.BuildSignaledDoubleTrackRailway(sites_a, sites_b, pass_id, loco_id, wagon_id, false, hq_town_id, dest_town)) {
                 return true;
             }
         }
+        AILog.Info("[Rail] Passenger scan finished: no affordable, buildable paired corridor found.");
         return false;
     }
 
@@ -88,6 +99,7 @@ class RailBuilder {
         cargos.KeepValue(0);
         cargos.Valuate(AICargo.GetCargoIncome, 50, 20);
         cargos.Sort(AIList.SORT_BY_VALUE, false);
+        AILog.Info("[Rail] Scanning freight opportunities across " + cargos.Count() + " non-passenger cargo types.");
 
         foreach (cargo_id, _ in cargos) {
             local loco_id = this.GetBestLocomotive(this.current_rail_type);
@@ -99,6 +111,9 @@ class RailBuilder {
             producers.KeepAboveValue(45);
             producers.Sort(AIList.SORT_BY_VALUE, false);
             producers.KeepTop(8);
+            if (producers.IsEmpty()) continue;
+            AILog.Info("[Rail] Freight cargo " + AICargo.GetName(cargo_id) +
+                " has " + producers.Count() + " qualifying producers.");
 
             foreach (prod_id, _ in producers) {
                 local prod_loc = AIIndustry.GetLocation(prod_id);
@@ -115,9 +130,15 @@ class RailBuilder {
                     if (avoid_competitors && this.HasRivalStationNearby(cons_loc, 10)) continue;
 
                     local sites_a = this.FindStationSiteCandidates(prod_loc, cons_loc, cargo_id, true, null, 4);
-                    if (sites_a.len() == 0) continue;
+                    if (sites_a.len() == 0) {
+                        AILog.Info("[Rail] No valid station footprint at freight producer " + AIIndustry.GetName(prod_id) + ".");
+                        continue;
+                    }
                     local sites_b = this.FindStationSiteCandidates(cons_loc, prod_loc, cargo_id, false, null, 4);
-                    if (sites_b.len() == 0) continue;
+                    if (sites_b.len() == 0) {
+                        AILog.Info("[Rail] No valid station footprint at freight consumer " + AIIndustry.GetName(cons_id) + ".");
+                        continue;
+                    }
 
                     AILog.Info("[Rail] Comparing " + (sites_a.len() * sites_b.len()) + " freight station/approach combinations: " + AIIndustry.GetName(prod_id) + " -> " + AIIndustry.GetName(cons_id));
                     if (this.BuildSignaledDoubleTrackRailway(sites_a, sites_b, cargo_id, loco_id, wagon_id, true, prod_id, cons_id)) {
@@ -126,6 +147,7 @@ class RailBuilder {
                 }
             }
         }
+        AILog.Info("[Rail] Freight scan finished: no complete freight corridor passed planning and affordability checks.");
         return false;
     }
 
