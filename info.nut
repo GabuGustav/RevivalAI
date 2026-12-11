@@ -2,8 +2,8 @@ class RevivalAI extends AIInfo {
     function GetAuthor()      { return "MonopolyDev"; }
     function GetName()        { return "Revival AI"; }
     function GetDescription() { return "Adaptive transport AI with persistent company state, conservative finance and competitor-aware expansion."; }
-    function GetVersion()     { return 3; }
-    function GetDate()        { return "2026-12-11"; }
+    function GetVersion()     { return 4; }
+    function GetDate()        { return "2026-12-12"; }
     function CreateInstance() { return "RevivalAI"; }
     function GetShortName()   { return "RVAI"; }
     function GetAPIVersion()  { return "16"; }
