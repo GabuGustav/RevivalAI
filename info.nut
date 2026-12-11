@@ -13,7 +13,7 @@ class RevivalAI extends AIInfo {
             name = "aggression_mode",
             description = "Stance (0=Avoid, 1=Piggyback, 2=Aggressive retaliation)",
             default_value = 0,
-            min_value = 0, max_value = 2, step_size = 1, flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
+            min_value = 0, max_value = 2, step_size = 1, flags = AIInfo.CONFIG_INGAME
         });
         AddSetting({
             name = "use_road",
@@ -36,8 +36,8 @@ class RevivalAI extends AIInfo {
         AddSetting({
             name = "retaliation_radius",
             description = "Tile radius around RevivalAI stations used for rival detection",
-            easy_value = 12, medium_value = 8, hard_value = 5, custom_value = 8,
-            min_value = 2, max_value = 20, step_size = 1, flags = AIInfo.CONFIG_BOOLEAN | AIInfo.CONFIG_INGAME
+            default_value = 8,
+            min_value = 2, max_value = 20, step_size = 1, flags = AIInfo.CONFIG_INGAME
         });
     }
 }
