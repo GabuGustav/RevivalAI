@@ -3,6 +3,7 @@
 ## Unreleased — version 3
 
 ### Added
+- Persisted rail construction jobs with per-command asset ledgers, reverse-order rollback on immediate infrastructure failure, and startup auditing for interrupted builds.
 - A paired-corridor rail planner that compares multiple station-site/orientation combinations and ranks complete candidates by AITestMode/AIAccounting construction cost.
 - Economic, market, strategy, route and fleet manager modules.
 - GitHub Actions static source validation and dependency checks.
@@ -20,8 +21,8 @@
 - AI metadata version incremented to 3.
 
 ### Known limitations
-- Failed real rail construction can leave partial infrastructure; complete rollback/recovery journaling is not yet implemented.
+- Failed rail infrastructure builds use best-effort reverse-order rollback. If rollback is incomplete, or the AI is interrupted mid-build, the asset ledger is retained for manual recovery; post-crash demolition is intentionally not automatic.
 - Rail station footprints remain flat-land-only; automated terrain shaping and four-track capacity expansion are not yet implemented.
-- Builders do not yet register verified station IDs into the route registry.
+- Road and air builders do not yet register verified station IDs into the route registry.
 - Route profitability and per-vehicle profit sampling are not yet used for investment or replacement decisions.
 - Static CI does not compile Squirrel against OpenTTD or simulate gameplay.

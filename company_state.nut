@@ -116,13 +116,38 @@ class RevivalCompanyState {
         return false;
     }
 
-    function BeginConstruction(job_type, origin, destination) {
+    function BeginConstruction(job_type, origin, destination, plan = null) {
         local job_id = this.next_job_id++;
-        this.pending_jobs.append({ id = job_id, type = job_type, origin = origin, destination = destination });
+        this.pending_jobs.append({
+            id = job_id, type = job_type, origin = origin, destination = destination,
+            phase = "building_infrastructure", plan = plan, built = []
+        });
         return job_id;
     }
 
-    function CompleteConstruction(job_id, succeeded, reason) {
+    function GetConstructionJob(job_id) {
+        foreach (job in this.pending_jobs) {
+            if (typeof(job) == "table" && "id" in job && job.id == job_id) return job;
+        }
+        return null;
+    }
+
+    function SetConstructionPhase(job_id, phase) {
+        local job = this.GetConstructionJob(job_id);
+        if (job == null) return false;
+        job.phase = phase;
+        return true;
+    }
+
+    function RecordConstructionStep(job_id, step) {
+        local job = this.GetConstructionJob(job_id);
+        if (job == null || typeof(step) != "table") return false;
+        if (!("built" in job) || typeof(job.built) != "array") job.built <- [];
+        job.built.append(step);
+        return true;
+    }
+
+    function CompleteConstruction(job_id, succeeded, reason, rollback_succeeded = null) {
         for (local i = 0; i < this.pending_jobs.len(); i++) {
             local job = this.pending_jobs[i];
             if (typeof(job) != "table" || !("id" in job) || job.id != job_id) continue;
@@ -130,13 +155,38 @@ class RevivalCompanyState {
             if (!succeeded) {
                 this.failed_jobs.append({
                     id = job_id, type = job.type, origin = job.origin,
-                    destination = job.destination, reason = reason
+                    destination = job.destination, phase = ("phase" in job) ? job.phase : "unknown",
+                    plan = ("plan" in job) ? job.plan : null,
+                    built = ("built" in job && typeof(job.built) == "array") ? job.built : [],
+                    reason = reason, rollback_succeeded = rollback_succeeded
                 });
                 while (this.failed_jobs.len() > 32) this.failed_jobs.remove(0);
             }
             return true;
         }
         return false;
+    }
+
+    function AuditInterruptedConstruction() {
+        local interrupted = this.pending_jobs.len();
+        foreach (job in this.pending_jobs) {
+            if (typeof(job) != "table" || !("id" in job)) continue;
+            this.failed_jobs.append({
+                id = job.id, type = ("type" in job) ? job.type : "unknown",
+                origin = ("origin" in job) ? job.origin : null,
+                destination = ("destination" in job) ? job.destination : null,
+                phase = ("phase" in job) ? job.phase : "unknown",
+                plan = ("plan" in job) ? job.plan : null,
+                built = ("built" in job && typeof(job.built) == "array") ? job.built : [],
+                reason = "AI restarted while construction was in progress; inspect the recorded build steps.",
+                rollback_succeeded = null
+            });
+        }
+        this.pending_jobs = [];
+        while (this.failed_jobs.len() > 32) this.failed_jobs.remove(0);
+        if (interrupted > 0)
+            AILog.Warning("[Recovery] " + interrupted + " interrupted construction job(s) recorded for manual recovery.");
+        return interrupted;
     }
 
     function Contains(values, wanted) {
