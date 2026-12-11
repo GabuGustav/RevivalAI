@@ -136,14 +136,9 @@ class RevivalAI extends AIController {
         if (action == "retaliate") { this.RunRetaliation(); return; }
         if (action == "piggyback") { this.RunPiggyback(); return; }
 
-        // If most of the current fleet is loss-making and aggregate annual profit
-        // is negative, pause network expansion and let existing services recover.
-        if (this.fleet.GetTotalCount() >= 3 &&
-            this.fleet.GetProfitLastYear() < 0 &&
-            this.fleet.GetUnprofitableCount() * 2 >= this.fleet.GetTotalCount()) {
-            AILog.Info("[Finance] Expansion paused: most primary vehicles were unprofitable last year.");
-            return;
-        }
+        // A loss-making service must not freeze every transport mode.
+        // Expansion decisions are made per mode/route; rail and road may still
+        // be profitable even while an aircraft is temporarily loss-making.
 
         local balance = this.economy.GetBalance();
         this.rail_builder.UpgradeNetworkIfFeasible(balance);
