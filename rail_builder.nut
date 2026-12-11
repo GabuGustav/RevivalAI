@@ -23,23 +23,16 @@
     }
 
     function UpgradeNetworkIfFeasible(balance) {
+        // Do not convert the whole map: that can affect rival track and has no
+        // reliable cost estimate. Select the faster type for future construction.
         if (balance < 15000000) return false;
         local best_rt = this.GetFastestRailType();
         if (best_rt == null || best_rt == this.current_rail_type) return false;
-
-        local stations = AIStationList(AIStation.STATION_TRAIN);
-        if (stations.IsEmpty()) return false;
-
+        if (AIStationList(AIStation.STATION_TRAIN).IsEmpty()) return false;
+        this.current_rail_type = best_rt;
         AIRail.SetCurrentRailType(best_rt);
-        local corner1 = AIMap.GetTileIndex(1, 1);
-        local corner2 = AIMap.GetTileIndex(AIMap.GetMapSizeX() - 2, AIMap.GetMapSizeY() - 2);
-
-        if (AIRail.ConvertRailType(corner1, corner2, best_rt)) {
-            this.current_rail_type = best_rt;
-            AILog.Info("[Rail Upgrade] Upgraded entire rail network to " + AIRail.GetName(best_rt) + "!");
-            return true;
-        }
-        return false;
+        AILog.Info("[Rail Upgrade] New construction will use " + AIRail.GetName(best_rt) + "; existing track remains unchanged.");
+        return true;
     }
 
     function BuildTownToTownPassengerRail(hq_town_id, avoid_competitors) {
@@ -135,71 +128,80 @@
     }
 
     function BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, full_load) {
-        // 1. Pathfind Track 1 (Outbound)
         local path1 = this.FindRailPath(st_a.lead1, st_a.exit1, st_b.lead1, st_b.exit1, []);
-        if (typeof(path1) != "instance") {
-            AILog.Warning("[Rail] Outbound route blocked—skipping cleanly.");
-            return false;
-        }
-
-        // 2. Pathfind Track 2 (Return) - flexible routing so it shares tight bridges/valleys if needed
+        if (typeof(path1) != "instance") { AILog.Warning("[Rail] Outbound route blocked."); return false; }
         local path2 = this.FindRailPath(st_b.lead2, st_b.exit2, st_a.lead2, st_a.exit2, []);
-        if (typeof(path2) != "instance") {
-            AILog.Warning("[Rail] Return route blocked—skipping cleanly.");
-            return false;
-        }
+        if (typeof(path2) != "instance") { AILog.Warning("[Rail] Return route blocked."); return false; }
 
-        // 3. Full AITestMode Dry-Run of stations + throats + both tracks + depot
+        // Dry-run includes signals and the depot throat.
         {
             local test = AITestMode();
             if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) return false;
             if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) return false;
-
             if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1)) return false;
             if (!AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2)) return false;
             if (!AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1)) return false;
             if (!AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) return false;
-
-            if (!this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, false)) return false;
-            if (!this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, false)) return false;
+            if (!this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, true)) return false;
+            if (!this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, true)) return false;
             if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1)) return false;
+            if (!AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1)) return false;
+            if (!AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) return false;
         }
 
-        // 4. Dry-run passed 100%! Build everything for real
-        AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW);
-        AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW);
+        // Real construction checks every critical command. Failed real builds are
+        // marked incomplete rather than being announced as a working route.
+        if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) {
+            AILog.Warning("[Rail] Origin station build failed: " + AIError.GetLastErrorString()); return false;
+        }
+        if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) {
+            AILog.Warning("[Rail] Destination station build failed; origin remains for recovery."); return false;
+        }
+        if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1) ||
+            !AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2) ||
+            !AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1) ||
+            !AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) {
+            AILog.Warning("[Rail] Station throat construction failed."); return false;
+        }
+        if (!this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, true) ||
+            !this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, true)) {
+            AILog.Warning("[Rail] Track or signal placement failed."); return false;
+        }
+        if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1) ||
+            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1) ||
+            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) {
+            AILog.Warning("[Rail] Depot connection failed."); return false;
+        }
 
-        AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1);
-        AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2);
-        AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1);
-        AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2);
-
-        this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, true);
-        this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, true);
-
-        AIRail.BuildRailDepot(st_a.depot, st_a.exit1);
-        AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1);
-        AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1);
-
-        // 5. Launch 2 Trains on the double-track line
+        local launched = 0;
         for (local tr = 0; tr < 2; tr++) {
             local train = AIVehicle.BuildVehicle(st_a.depot, loco_id);
-            if (!AIVehicle.IsValidVehicle(train)) break;
-
+            if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed."); break; }
+            local wagon_count = 0;
             for (local w = 0; w < 4; w++) {
                 local wagon = AIVehicle.BuildVehicle(st_a.depot, wagon_id);
-                if (AIVehicle.IsValidVehicle(wagon)) {
-                    AIVehicle.RefitVehicle(wagon, cargo_id);
-                    AIVehicle.MoveWagon(wagon, 0, train, w);
+                if (!AIVehicle.IsValidVehicle(wagon)) break;
+                if (!AIVehicle.RefitVehicle(wagon, cargo_id) || !AIVehicle.MoveWagon(wagon, 0, train, w)) {
+                    AIVehicle.SellVehicle(wagon);
+                    continue;
                 }
+                wagon_count++;
             }
-
-            AIOrder.AppendOrder(train, st_a.tile, full_load ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE);
-            AIOrder.AppendOrder(train, st_b.tile, AIOrder.OF_NONE);
-            AIVehicle.StartStopVehicle(train);
+            if (wagon_count == 0 ||
+                !AIOrder.AppendOrder(train, st_a.tile, full_load ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE) ||
+                !AIOrder.AppendOrder(train, st_b.tile, AIOrder.OF_NONE) ||
+                !AIVehicle.StartStopVehicle(train)) {
+                AILog.Warning("[Rail] Train failed consist/order/start validation.");
+                AIVehicle.SellVehicle(train);
+                continue;
+            }
+            launched++;
         }
-
-        AILog.Info("[Rail] SUCCESS! Built double-track railway (" + st_a.label + " <-> " + st_b.label + ") with 2x " + AIEngine.GetName(loco_id) + "!");
+        if (launched == 0) {
+            AILog.Warning("[Rail] Infrastructure exists but no train entered service; route is not successful.");
+            return false;
+        }
+        AILog.Info("[Rail] Service launched with " + launched + " train(s) on " + st_a.label + " <-> " + st_b.label + ".");
         return true;
     }
 
@@ -242,7 +244,7 @@
                 if (!AIRail.BuildRail(prev, curr, next)) return false;
 
                 if (place_signals && (i % 6 == 0) && !AIRail.IsRailStationTile(curr)) {
-                    AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS_ONEWAY);
+                    if (!AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS_ONEWAY)) return false;
                 }
             } else if (AIMap.DistanceManhattan(curr, next) > 1) {
                 if (!AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {

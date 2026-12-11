@@ -29,7 +29,7 @@ if not "!CURR_STATE!"=="!LAST_STATE!" (
     echo   Destination: %DEST_DIR%
     echo ========================================================
     if not exist "%DEST_DIR%" mkdir "%DEST_DIR%"
-    tar -cf "%TAR_PATH%" --exclude=.git --exclude=.github --exclude=docs --exclude=build.bat --exclude=README.md --exclude=CHANGELOG.md -C "%SOURCE_DIR%" .
+    tar -cf "%TAR_PATH%" --exclude=.git --exclude=.github --exclude=docs --exclude=build.bat --exclude=README.md --exclude=CHANGELOG.md --exclude=tests --exclude=.gitignore -C "%SOURCE_DIR%" .
     if !errorlevel! equ 0 (
         echo.
         echo [SUCCESS] Updated "%TAR_PATH%"

@@ -1,50 +1,44 @@
 # RevivalAI architecture
 
-## Current modules
-- `main.nut`: AI controller and decision loop.
-- `info.nut`: OpenTTD AI metadata and settings.
-- `company_state.nut`: persistent company state and live inventory reconciliation.
-- `builder.nut`: road construction.
-- `rail_builder.nut`: railway construction.
-- `air_builder.nut`: airports and aircraft.
+## Execution layers
 
-The controller schedules work. Builders execute construction requests; they should not become independent strategic planners.
+| Layer | Module | Responsibility |
+| --- | --- | --- |
+| Controller | `main.nut` | Scheduling, save/load, coordination |
+| State | `company_state.nut` | Persistent company and route/job metadata |
+| Economics | `economic_manager.nut` | Reserve, emergency credit, debt repayment |
+| Market | `market_analyzer.nut` | Town opportunity scoring, rival hub discovery |
+| Strategy | `strategy_manager.nut` | Expansion/piggyback/retaliation selection |
+| Routes | `route_manager.nut` | Route inventory audit and lifecycle counts |
+| Fleet | `fleet_manager.nut` | Road/rail/air vehicle inventory |
+| Construction | `builder.nut`, `rail_builder.nut`, `air_builder.nut` | Transport execution |
 
-## Target responsibility boundaries
+## Decision cycle
+1. Restore emergency liquidity only when cash falls below one-third of reserve.
+2. Revalidate the HQ town and retry site selection if needed.
+3. Scan company stations for rival station tiles within the configured radius.
+4. Select strategy from stance and current rival detections.
+5. Apply estimated-cost plus reserve gates before construction.
+6. Audit route assets and refresh fleet counts.
+7. Yield to the game and repeat.
 
-| System | Responsibility |
-| --- | --- |
-| Main controller | Coordinates the decision cycle |
-| Company state | Persists routes, assets and construction jobs |
-| Economic manager | Cash flow, reserves, debt and investment limits |
-| Market analyzer | Demand and opportunity discovery |
-| Strategy manager | Expansion, territorial posture and retaliation |
-| Route manager | Route lifecycle, performance and recovery |
-| Fleet manager | Vehicle assignment, capacity and utilization |
-| Builders | Execute approved road, rail and air construction |
+Rival detection is transient. A rival is an active provocation only while its station tiles remain inside the configured radius of one of our stations. Aggressive mode does not permanently disable expansion when no rival is present.
 
-## Company-state contract
+## Construction contract
+Builders must verify critical infrastructure commands, vehicle purchase, orders and startup. Road and air builders perform these checks and remove some failed assets. Rail construction checks dry-run and real commands, signals, consists, orders and train startup. A failed real rail build can still leave partial infrastructure; a complete rollback journal remains necessary.
 
-The state module stores serializable Squirrel tables and arrays: route identifiers and metadata, construction-job identifiers, pending jobs, bounded failed-job history, and snapshots of currently owned station and vehicle IDs.
+## Route lifecycle
+The state module supports route records with statuses such as `candidate`, `approved`, `building`, `unverified`, `operational`, `needs_attention`, `recovering` and `retired`. The route manager audits records against live station and vehicle lists. Builders are not yet wired to register operational routes because they do not consistently expose verified station IDs and complete metadata. The registry is not yet a live profitability database.
 
-Live inventory is reconstructed from OpenTTD AI lists during reconciliation. Saved inventory snapshots are diagnostic state, not proof that an asset still exists.
+## Economics and intelligence
+The economic manager uses a reserve-first policy: no routine borrowing to reach an expansion target; emergency credit only below a fraction of reserve; debt repayment from surplus; construction gated by estimated cost plus reserve.
 
-Route lifecycle values planned for use are `candidate`, `approved`, `building`, `unverified`, `operational`, `needs_attention`, `recovering` and `retired`.
+The market analyzer scores passenger-town piggyback opportunities using population and distance, requiring rival-station presence. Rail and air builders retain their own candidate discovery. Expected revenue, running cost, payback period, utilization and cargo forecasts are not yet modeled.
 
-Existing builders do not yet provide sufficiently trustworthy construction results to register their output as operational routes. Wiring is deferred until construction calls are checked and verified.
+The fleet manager provides live vehicle counts by transport type. Profit sampling, replacement, retirement and capacity balancing remain future extensions.
+
+## Rail type policy
+Map-wide rail conversion could affect unrelated or rival track and has no reliable cost estimate. The revised policy selects the fastest available rail type for new construction after the balance threshold. Existing rail remains untouched.
 
 ## Save compatibility
-
-The controller preserves its existing `hq`, `provoked` and `air` keys and adds a nested `state` record. The state payload has its own schema number. Missing or malformed optional fields retain defaults; unknown newer schemas are ignored.
-
-## Construction transaction boundary
-
-1. Receive an economically approved request.
-2. Begin a tracked construction job.
-3. Validate feasibility.
-4. Execute construction and check important API results.
-5. Verify infrastructure, vehicles and orders.
-6. Register a route only after verification.
-7. Complete the job or record failure and cleanup.
-
-This transaction contract is not yet implemented across all builders.
+Existing `hq`, `provoked` and `air` keys are preserved. New state is stored under `state` with its own schema number. Rival detections are refreshed after load to avoid stale permanent retaliation.

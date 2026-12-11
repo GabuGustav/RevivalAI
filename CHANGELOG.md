@@ -1,17 +1,23 @@
 # Changelog
 
-## Unreleased
+## Unreleased — version 3
+
 ### Added
-- Versioned persistent company-state module.
-- Live reconciliation of owned station and vehicle identifiers.
-- Route registry and construction-job lifecycle primitives.
-- Architecture and development documentation.
-- Recursive repository-relative packaging watcher with configurable output path.
+- Economic, market, strategy, route and fleet manager modules.
+- GitHub Actions static source validation and dependency checks.
 
 ### Changed
-- AI metadata version incremented to 2.
-- Main controller now saves, loads and periodically reconciles company state.
+- Road builders verify vehicle purchase, orders and startup; failed bus routes clean up stations and depots.
+- Rail builders check real construction, signal placement, consists, orders and startup before reporting service.
+- Rail type selection now affects future construction only instead of converting the entire map.
+- Air builders verify aircraft orders/startup and clean up failed aircraft routes.
+- Finance protects an emergency reserve and avoids routine borrowing to a fixed cash target.
+- Rival detection is refreshed each cycle; retaliation only runs while rival stations are actively detected.
+- HQ selection retries alternative towns instead of recording a town where HQ construction failed.
+- AI metadata version incremented to 3.
 
-### Limitations
-- Existing builders are not yet integrated with the route/job registry; construction verification is the next phase.
-- No OpenTTD runtime validation has been performed for this change.
+### Known limitations
+- Failed real rail construction can leave partial infrastructure; complete rollback is not yet implemented.
+- Builders do not yet register verified station IDs into the route registry.
+- Route profitability and per-vehicle profit sampling are not yet used for investment or replacement decisions.
+- Static CI does not compile Squirrel against OpenTTD or simulate gameplay.

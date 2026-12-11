@@ -66,11 +66,16 @@
                 return false;
             }
 
-            AIOrder.AppendOrder(plane, site_a, AIOrder.OF_NONE);
-            AIOrder.AppendOrder(plane, site_b, AIOrder.OF_NONE);
-            AIVehicle.StartStopVehicle(plane);
-
-            AILog.Info("[Air] SUCCESS! Launched " + AIEngine.GetName(plane_id) + " (" + AITown.GetName(hq_town_id) + " <-> " + AITown.GetName(dest_town) + ")");
+            if (!AIOrder.AppendOrder(plane, site_a, AIOrder.OF_NONE) ||
+                !AIOrder.AppendOrder(plane, site_b, AIOrder.OF_NONE) ||
+                !AIVehicle.StartStopVehicle(plane)) {
+                AILog.Warning("[Air] Aircraft failed order/start validation; cleaning up.");
+                AIVehicle.SellVehicle(plane);
+                AIAirport.RemoveAirport(site_a);
+                AIAirport.RemoveAirport(site_b);
+                return false;
+            }
+            AILog.Info("[Air] Service launched: " + AIEngine.GetName(plane_id) + " (" + AITown.GetName(hq_town_id) + " <-> " + AITown.GetName(dest_town) + ")");
             return true;
         }
         return false;
