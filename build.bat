@@ -12,7 +12,7 @@ set "TAR_EXE="
 
 title RevivalAI Package Watcher (Press ESC to Exit)
 
-if not exist "%SOURCE_DIR%info.nut" (
+if not exist "%SOURCE_DIR%\info.nut" (
     echo [ERROR] info.nut was not found beside build.bat.
     exit /b 1
 )
