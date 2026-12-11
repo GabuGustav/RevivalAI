@@ -3,6 +3,7 @@ import("pathfinder.rail", "RailPathFinder", 1);
 require("builder.nut");
 require("rail_builder.nut");
 require("air_builder.nut");
+require("company_state.nut");
 
 class RevivalAI extends AIController {
     company_id = null;
@@ -11,6 +12,7 @@ class RevivalAI extends AIController {
     builder = null;
     rail_builder = null;
     air_builder = null;
+    state = null;
     airport_built = false;
 
     constructor() {
@@ -18,18 +20,24 @@ class RevivalAI extends AIController {
         this.builder = RouteBuilder(this.company_id);
         this.rail_builder = RailBuilder(this.company_id);
         this.air_builder = AirBuilder(this.company_id);
+        this.state = RevivalCompanyState(this.company_id);
     }
 
     function Save() {
-        return { hq = this.hq_town_id, provoked = this.provoked_companies, air = this.airport_built };
+        return {
+            hq = this.hq_town_id,
+            provoked = this.provoked_companies,
+            air = this.airport_built,
+            state = this.state.Save()
+        };
     }
 
     function Load(version, data) {
-        if (data != null) {
-            if ("hq" in data) this.hq_town_id = data.hq;
-            if ("provoked" in data) this.provoked_companies = data.provoked;
-            if ("air" in data) this.airport_built = data.air;
-        }
+        if (data == null) return;
+        if ("hq" in data) this.hq_town_id = data.hq;
+        if ("provoked" in data) this.provoked_companies = data.provoked;
+        if ("air" in data) this.airport_built = data.air;
+        if ("state" in data) this.state.Load(data.state);
     }
 
     function Start() {
@@ -39,19 +47,20 @@ class RevivalAI extends AIController {
         AICompany.SetAutoRenewMoney(100000);
 
         this.PickAndBuildHQ();
+        this.state.ReconcileInventory();
         AILog.Info("Revival AI v4.0 online! Double-Track Signals + Rail Upgrades + Airport active. HQ: " + AITown.GetName(this.hq_town_id));
 
         while (true) {
             this.ManageFinances(4500000);
             this.ScanForProvocations();
             this.ExecuteStrategy();
+            this.state.ReconcileInventory();
             this.Sleep(100);
         }
     }
 
     function PickAndBuildHQ() {
         if (this.hq_town_id != null && AITown.IsValidTown(this.hq_town_id)) return;
-
         local towns = AITownList();
         towns.Valuate(AITown.GetPopulation);
         towns.KeepAboveValue(700);
@@ -82,14 +91,12 @@ class RevivalAI extends AIController {
         local balance = AICompany.GetBankBalance(this.company_id);
         local loan = AICompany.GetLoanAmount();
         local interval = AICompany.GetLoanInterval();
-
         if (balance < target_cash && loan < 8000000 && loan < AICompany.GetMaxLoanAmount()) {
             local needed = ((target_cash - balance) / interval + 1) * interval;
             local new_loan = loan + needed;
             if (new_loan > 8000000) new_loan = 8000000;
             AICompany.SetLoanAmount(new_loan);
         }
-
         if (loan > 0 && balance > (target_cash + 1500000)) {
             local repayable = ((balance - target_cash - 1000000) / interval) * interval;
             if (repayable > loan) repayable = loan;
@@ -103,18 +110,15 @@ class RevivalAI extends AIController {
     function ScanForProvocations() {
         local radius = AIController.GetSetting("retaliation_radius");
         local my_stations = AIStationList(AIStation.STATION_ANY);
-
         foreach (station_id, _ in my_stations) {
             local loc = AIStation.GetLocation(station_id);
             local sx = AIMap.GetTileX(loc);
             local sy = AIMap.GetTileY(loc);
-
             for (local x = sx - radius; x <= sx + radius; x++) {
                 for (local y = sy - radius; y <= sy + radius; y++) {
                     local tile = AIMap.GetTileIndex(x, y);
                     if (!AIMap.IsValidTile(tile)) continue;
                     local owner = AITile.GetOwner(tile);
-
                     if (owner != this.company_id && owner != AICompany.COMPANY_INVALID && AITile.IsStationTile(tile)) {
                         if (!(owner in this.provoked_companies)) {
                             this.provoked_companies[owner] <- true;
@@ -129,7 +133,6 @@ class RevivalAI extends AIController {
     function ExecuteStrategy() {
         local mode = AIController.GetSetting("aggression_mode");
         local balance = AICompany.GetBankBalance(this.company_id);
-
         if (this.provoked_companies.len() > 0 || mode == 2) {
             this.RunRetaliation();
             return;
@@ -138,34 +141,21 @@ class RevivalAI extends AIController {
             this.RunPiggyback();
             return;
         }
-
-        // Upgrade cheap track to Electric / High-Speed Rail once rich (> £15M)
         this.rail_builder.UpgradeNetworkIfFeasible(balance);
-
         local my_stations = AIStationList(AIStation.STATION_ANY);
-
-        // 1. Grow HQ town with local bus grid
         if (my_stations.Count() < 4) {
             if (this.builder.BuildHQTownBusNetwork(this.hq_town_id)) return;
         }
-
-        // 2. Build Regional Airport from HQ town to a distant uncontested city
         if (!this.airport_built && balance > 2500000) {
             if (this.air_builder.BuildAirportPair(this.hq_town_id, true)) {
                 this.airport_built = true;
                 return;
             }
         }
-
-        // 3. Build Signaled Double-Track Express Passenger Railway from HQ town
         if (balance > 2000000) {
             if (this.rail_builder.BuildTownToTownPassengerRail(this.hq_town_id, true)) return;
         }
-
-        // 4. Expand into Signaled Double-Track Freight Rail
-        if (balance > 2500000) {
-            this.rail_builder.BuildFreightRailRoute(true);
-        }
+        if (balance > 2500000) this.rail_builder.BuildFreightRailRoute(true);
     }
 
     function RunPiggyback() {
@@ -173,7 +163,6 @@ class RevivalAI extends AIController {
         towns.Valuate(AITown.GetPopulation);
         towns.Sort(AIList.SORT_BY_VALUE, false);
         towns.KeepTop(15);
-
         foreach (town_id, pop in towns) {
             if (pop < 700) continue;
             if (this.builder.BuildPiggybackBusRoute(town_id)) return;
@@ -186,7 +175,6 @@ class RevivalAI extends AIController {
         towns.Valuate(AITown.GetPopulation);
         towns.Sort(AIList.SORT_BY_VALUE, false);
         towns.KeepTop(15);
-
         foreach (town_id, pop in towns) {
             local loc = AITown.GetLocation(town_id);
             if (this.builder.IsAreaOccupied(loc, 10)) {

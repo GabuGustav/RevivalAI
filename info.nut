@@ -2,7 +2,7 @@ class RevivalAI extends AIInfo {
     function GetAuthor()      { return "MonopolyDev"; }
     function GetName()        { return "Revival AI"; }
     function GetDescription() { return "Adaptive AI: avoids players by default, piggybacks hubs, and retaliates if provoked."; }
-    function GetVersion()     { return 1; }
+    function GetVersion()     { return 2; }
     function GetDate()        { return "2026-12-11"; }
     function CreateInstance() { return "RevivalAI"; }
     function GetShortName()   { return "RVAI"; }
@@ -36,5 +36,4 @@ class RevivalAI extends AIInfo {
         });
     }
 }
-
 RegisterAI(RevivalAI());
