@@ -4,7 +4,7 @@
 
 Run `build.bat` from the repository directory. It watches files recursively and creates `RevivalAI.tar` in the configured OpenTTD AI directory.
 
-Default destination: `%USERPROFILE%\Documents\OpenTTD\content_download\ai`.
+Default destination: `D:\OpenTTD\content_download\ai`.
 
 Set `OPENTTD_AI_DEST` before launching the script to use another installation. The archive excludes Git metadata, documentation and the packaging script; AI source and `info.nut` remain at its root.
 
