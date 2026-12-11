@@ -8,6 +8,7 @@
 - GitHub Actions static source validation and dependency checks.
 
 ### Changed
+- Rail shuttles now start from opposite endpoint depots on their assigned parallel platforms; each corridor uses bidirectional PBS signals so trains can reverse at terminal stations and return without requiring a platform crossover.
 - Road builders verify vehicle purchase, orders and startup; failed bus routes clean up stations and depots.
 - Rail builders validate and cost station throats, tracks, bridges/tunnels, signals and depot access before building; return paths avoid outbound corridor tiles.
 - Rail investment now checks estimated infrastructure and train purchase costs against cash plus the emergency reserve.
