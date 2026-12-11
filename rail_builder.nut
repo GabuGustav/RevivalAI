@@ -136,9 +136,19 @@ class RailBuilder {
             return false;
         }
 
+        local vehicle_budget = (AIEngine.GetPrice(loco_id) * 2) + (AIEngine.GetPrice(wagon_id) * 8);
+        local required_budget = candidate.estimated_cost + vehicle_budget + 750000;
+        local available_cash = AICompany.GetBankBalance(this.company_id);
         AILog.Info("[Rail Planner] Selected " + candidate.st_a.label + " -> " + candidate.st_b.label +
             "; estimated infrastructure cost=" + candidate.estimated_cost +
+            "; estimated train purchase=" + vehicle_budget +
             "; route tiles=" + candidate.route_length + ".");
+
+        if (available_cash < required_budget) {
+            AILog.Info("[Rail Planner] Candidate rejected by affordability check: needs " + required_budget +
+                " including the emergency reserve; cash=" + available_cash + ".");
+            return false;
+        }
 
         if (!this.BuildRailInfrastructure(candidate)) {
             AILog.Warning("[Rail] Real construction diverged from the validated plan. Infrastructure may require recovery.");
