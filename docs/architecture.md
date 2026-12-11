@@ -33,7 +33,7 @@ The state module supports route records with statuses such as `candidate`, `appr
 ## Economics and intelligence
 The economic manager uses a reserve-first policy: no routine borrowing to reach an expansion target; emergency credit only below a fraction of reserve; debt repayment from surplus; construction gated by estimated cost plus reserve.
 
-The market analyzer scores passenger-town piggyback opportunities using population and distance, requiring rival-station presence. Rail and air builders retain their own candidate discovery. Expected revenue, running cost, payback period, utilization and cargo forecasts are not yet modeled.
+The market analyzer scores passenger-town piggyback opportunities using population and distance, requiring rival-station presence. The controller pauses new network expansion when aggregate previous-year fleet profit is negative and at least half of the primary fleet was unprofitable. Rail and air builders retain their own candidate discovery. Expected route revenue, capital payback, capacity utilization and cargo-flow forecasts are not yet modeled.
 
 The route manager samples the previous-year profit of registered primary vehicles and stores a route-level total. The fleet manager provides live vehicle counts and aggregate previous-year profit/unprofitable-vehicle counts. Automated replacement, retirement, capacity balancing and ROI-based investment selection remain future extensions.
 
