@@ -1,6 +1,7 @@
 import("pathfinder.road", "RoadPathFinder", 4);
 import("pathfinder.rail", "RailPathFinder", 1);
 require("builder.nut");
+require("rail_planner.nut");
 require("rail_builder.nut");
 require("air_builder.nut");
 require("company_state.nut");
