@@ -183,28 +183,32 @@ class RailBuilder {
                 !AIOrder.AppendOrder(train, destination_tile, AIOrder.OF_NONE) ||
                 !AIVehicle.StartStopVehicle(train)) {
                 AILog.Warning("[Rail] Train failed consist/order/start validation at endpoint " + tr + ".");
+                if (AIVehicle.GetNumWagons(train) > 0) AIVehicle.SellWagonChain(train, 0);
                 AIVehicle.SellVehicle(train);
                 continue;
             }
             launched++;
             launched_vehicles.append(train);
         }
-        if (launched == 0) {
-            AILog.Warning("[Rail] Infrastructure exists but no train entered service; route is not successful.");
-            return false;
-        }
         if (this.company_state != null) {
             local station_a = AIStation.GetStationID(st_a.tile);
             local station_b = AIStation.GetStationID(st_b.tile);
             if (AIStation.IsValidStation(station_a) && AIStation.IsValidStation(station_b)) {
                 local route_id = this.company_state.RegisterRoute("rail", origin_ref, destination_ref,
-                    [station_a, station_b], launched_vehicles);
-                if (route_id != null) this.company_state.SetRouteStatus(route_id, "operational");
+                    [station_a, station_b], launched_vehicles, 2);
+                if (route_id != null) {
+                    this.company_state.SetRouteStatus(route_id, launched == 2 ? "operational" : "needs_attention");
+                }
             } else {
-                AILog.Warning("[Rail] Trains are running but station IDs could not be verified; route registry skipped.");
+                AILog.Warning("[Rail] Infrastructure exists but station IDs could not be verified; route registry skipped.");
             }
         }
-        AILog.Info("[Rail] Service launched with " + launched + " train(s) on " + st_a.label + " <-> " + st_b.label + ".");
+        if (launched != 2) {
+            AILog.Warning("[Rail] Infrastructure was built, but only " + launched +
+                " of 2 required corridor trains entered service. Route recorded for attention; duplicate expansion suppressed.");
+        } else {
+            AILog.Info("[Rail] Both directional corridor shuttles launched on " + st_a.label + " <-> " + st_b.label + ".");
+        }
         return true;
     }
 
