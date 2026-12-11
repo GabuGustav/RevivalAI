@@ -160,11 +160,17 @@ class RailBuilder {
         local launched = 0;
         local launched_vehicles = [];
         for (local tr = 0; tr < 2; tr++) {
-            local train = AIVehicle.BuildVehicle(st_a.depot, loco_id);
-            if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed."); break; }
+            // Each train is commissioned from the depot attached to its own
+            // platform/corridor. Two-way PBS signals let it reverse at the
+            // terminal station and return on that same protected corridor.
+            local depot = (tr == 0) ? st_a.depot : st_b.depot2;
+            local origin_tile = (tr == 0) ? st_a.tile : st_b.tile;
+            local destination_tile = (tr == 0) ? st_b.tile : st_a.tile;
+            local train = AIVehicle.BuildVehicle(depot, loco_id);
+            if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed at endpoint " + tr + "."); break; }
             local wagon_count = 0;
             for (local w = 0; w < 4; w++) {
-                local wagon = AIVehicle.BuildVehicle(st_a.depot, wagon_id);
+                local wagon = AIVehicle.BuildVehicle(depot, wagon_id);
                 if (!AIVehicle.IsValidVehicle(wagon)) break;
                 if (!AIVehicle.RefitVehicle(wagon, cargo_id) || !AIVehicle.MoveWagon(wagon, 0, train, wagon_count - 1)) {
                     AIVehicle.SellVehicle(wagon);
@@ -173,10 +179,10 @@ class RailBuilder {
                 wagon_count++;
             }
             if (wagon_count == 0 ||
-                !AIOrder.AppendOrder(train, st_a.tile, full_load ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE) ||
-                !AIOrder.AppendOrder(train, st_b.tile, AIOrder.OF_NONE) ||
+                !AIOrder.AppendOrder(train, origin_tile, full_load ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE) ||
+                !AIOrder.AppendOrder(train, destination_tile, AIOrder.OF_NONE) ||
                 !AIVehicle.StartStopVehicle(train)) {
-                AILog.Warning("[Rail] Train failed consist/order/start validation.");
+                AILog.Warning("[Rail] Train failed consist/order/start validation at endpoint " + tr + ".");
                 AIVehicle.SellVehicle(train);
                 continue;
             }
@@ -221,10 +227,17 @@ class RailBuilder {
             !this.LayPathWithSignals(candidate.path2, st_b.exit2, st_a.exit2, true)) {
             AILog.Warning("[Rail] Track, bridge, tunnel or signal placement failed."); return false;
         }
+        // One depot per corridor gives each shuttle a deterministic platform
+        // and avoids both trains entering the same one-way throat.
         if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1) ||
             !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1) ||
             !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) {
-            AILog.Warning("[Rail] Depot connection failed."); return false;
+            AILog.Warning("[Rail] Origin depot connection failed."); return false;
+        }
+        if (!AIRail.BuildRailDepot(st_b.depot2, st_b.exit2) ||
+            !AIRail.BuildRail(st_b.depot2, st_b.exit2, st_b.prev2) ||
+            !AIRail.BuildRail(st_b.depot2, st_b.exit2, st_b.lead2)) {
+            AILog.Warning("[Rail] Destination depot connection failed."); return false;
         }
         return true;
     }
@@ -297,7 +310,7 @@ class RailBuilder {
 
                 if (place_signals && (i % 6 == 0) && !AIRail.IsRailStationTile(curr) &&
                     !AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {
-                    if (!AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS_ONEWAY)) return false;
+                    if (!AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS)) return false;
                 }
             } else if (AIMap.DistanceManhattan(curr, next) > 1) {
                 if (!AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {
@@ -392,6 +405,11 @@ class RailBuilder {
         if (!AIMap.IsValidTile(dep) || !AITile.IsBuildable(dep) || AITile.GetSlope(dep) != AITile.SLOPE_FLAT) {
             return null;
         }
+        // Second depot is placed outside platform 2, on the opposite side.
+        local dep2 = AIMap.GetTileIndex(exit1_x + (px * 2), exit1_y + (py * 2));
+        if (!AIMap.IsValidTile(dep2) || !AITile.IsBuildable(dep2) || AITile.GetSlope(dep2) != AITile.SLOPE_FLAT) {
+            return null;
+        }
 
         local w = is_x ? 3 : 2;
         local h = is_x ? 2 : 3;
@@ -411,7 +429,8 @@ class RailBuilder {
             prev2 = AIMap.GetTileIndex(x + (d.dx * 2) + px, y + (d.dy * 2) + py),
             exit2 = AIMap.GetTileIndex(exit1_x + px, exit1_y + py),
             lead2 = AIMap.GetTileIndex(x + (d.dx * 4) + px, y + (d.dy * 4) + py),
-            depot = dep
+            depot = dep,
+            depot2 = dep2
         };
     }
 
