@@ -15,6 +15,7 @@ class RevivalAI extends AIController {
     builder = null; rail_builder = null; air_builder = null; state = null;
     economy = null; market = null; strategy = null; routes = null; fleet = null;
     airport_built = false;
+    strategy_cycles = 0;
 
     constructor() {
         this.company_id = AICompany.ResolveCompanyID(AICompany.COMPANY_SELF);
@@ -49,7 +50,7 @@ class RevivalAI extends AIController {
         this.routes.Audit();
         AILog.Info("[Startup] RevivalAI v3 online.");
         while (true) {
-            this.economy.ManageLiquidity(750000, 8000000);
+            this.economy.ManageLiquidity(750000, 8000000, 4500000);
             if (this.hq_town_id == null || !AITown.IsValidTown(this.hq_town_id)) this.PickAndBuildHQ();
             this.ScanForProvocations();
             this.ExecuteStrategy();
@@ -117,6 +118,19 @@ class RevivalAI extends AIController {
         if (this.hq_town_id == null || !AITown.IsValidTown(this.hq_town_id)) return;
         local mode = AIController.GetSetting("aggression_mode");
         local action = this.strategy.ChooseAction(mode, this.provoked_companies.len());
+        this.strategy_cycles++;
+        if ((this.strategy_cycles % 100) == 0) {
+            local cash = this.economy.GetBalance();
+            local loan = this.economy.GetLoan();
+            local stations_now = AIStationList(AIStation.STATION_ANY).Count();
+            AILog.Info("[Strategy] Heartbeat: action=" + action +
+                ", cash=" + cash + ", loan=" + loan +
+                ", stations=" + stations_now +
+                ", bus=" + (this.economy.CanInvest(1200000, 600000) ? "ready" : "blocked") +
+                ", airport=" + (this.economy.CanInvest(3500000, 1500000) ? "ready" : "blocked") +
+                ", passenger rail=" + (this.economy.CanInvest(3000000, 1500000) ? "ready" : "blocked") +
+                ", freight rail=" + (this.economy.CanInvest(4000000, 1500000) ? "ready" : "blocked") + ".");
+        }
         if (action == "retaliate") { this.RunRetaliation(); return; }
         if (action == "piggyback") { this.RunPiggyback(); return; }
 
