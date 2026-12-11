@@ -3,12 +3,14 @@
 ## Unreleased — version 3
 
 ### Added
+- A paired-corridor rail planner that compares multiple station-site/orientation combinations and ranks complete candidates by AITestMode/AIAccounting construction cost.
 - Economic, market, strategy, route and fleet manager modules.
 - GitHub Actions static source validation and dependency checks.
 
 ### Changed
 - Road builders verify vehicle purchase, orders and startup; failed bus routes clean up stations and depots.
-- Rail builders check real construction, signal placement, consists, orders and startup before reporting service.
+- Rail builders validate and cost station throats, tracks, bridges/tunnels, signals and depot access before building; return paths avoid outbound corridor tiles.
+- Rail investment now checks estimated infrastructure and train purchase costs against cash plus the emergency reserve.
 - Rail type selection now affects future construction only instead of converting the entire map.
 - Air builders verify aircraft orders/startup and clean up failed aircraft routes.
 - Finance protects an emergency reserve, avoids routine borrowing to a fixed cash target, and pauses expansion when most of the fleet is loss-making.
@@ -17,7 +19,8 @@
 - AI metadata version incremented to 3.
 
 ### Known limitations
-- Failed real rail construction can leave partial infrastructure; complete rollback is not yet implemented.
+- Failed real rail construction can leave partial infrastructure; complete rollback/recovery journaling is not yet implemented.
+- Rail station footprints remain flat-land-only; automated terrain shaping and four-track capacity expansion are not yet implemented.
 - Builders do not yet register verified station IDs into the route registry.
 - Route profitability and per-vehicle profit sampling are not yet used for investment or replacement decisions.
 - Static CI does not compile Squirrel against OpenTTD or simulate gameplay.
