@@ -1,11 +1,13 @@
-﻿class RailBuilder {
+class RailBuilder {
     company_id = null;
     company_state = null;
     current_rail_type = null;
+    route_planner = null;
 
     constructor(comp_id, state = null) {
         this.company_id = comp_id;
         this.company_state = state;
+        this.route_planner = RailRoutePlanner(this);
     }
 
     function GetCheapestRailType() {
@@ -61,14 +63,13 @@
             local dest_loc = AITown.GetLocation(dest_town);
             if (avoid_competitors && this.HasRivalStationNearby(dest_loc, 10)) continue;
 
-            local st_a = this.FindBestStationSite(hq_loc, dest_loc, pass_id, true, hq_town_id);
-            if (st_a == null) continue;
+            local sites_a = this.FindStationSiteCandidates(hq_loc, dest_loc, pass_id, true, hq_town_id, 4);
+            if (sites_a.len() == 0) continue;
+            local sites_b = this.FindStationSiteCandidates(dest_loc, hq_loc, pass_id, true, dest_town, 4);
+            if (sites_b.len() == 0) continue;
 
-            local st_b = this.FindBestStationSite(dest_loc, hq_loc, pass_id, true, dest_town);
-            if (st_b == null) continue;
-
-            AILog.Info("[Rail] Testing multi-orientation double-track: " + AITown.GetName(hq_town_id) + " (" + st_a.label + ") <-> " + AITown.GetName(dest_town) + " (" + st_b.label + ")");
-            if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, pass_id, loco_id, wagon_id, false, hq_town_id, dest_town)) {
+            AILog.Info("[Rail] Comparing " + (sites_a.len() * sites_b.len()) + " station/approach combinations for " + AITown.GetName(hq_town_id) + " <-> " + AITown.GetName(dest_town) + ".");
+            if (this.BuildSignaledDoubleTrackRailway(sites_a, sites_b, pass_id, loco_id, wagon_id, false, hq_town_id, dest_town)) {
                 return true;
             }
         }
@@ -113,14 +114,13 @@
                     local cons_loc = AIIndustry.GetLocation(cons_id);
                     if (avoid_competitors && this.HasRivalStationNearby(cons_loc, 10)) continue;
 
-                    local st_a = this.FindBestStationSite(prod_loc, cons_loc, cargo_id, true, null);
-                    if (st_a == null) continue;
+                    local sites_a = this.FindStationSiteCandidates(prod_loc, cons_loc, cargo_id, true, null, 4);
+                    if (sites_a.len() == 0) continue;
+                    local sites_b = this.FindStationSiteCandidates(cons_loc, prod_loc, cargo_id, false, null, 4);
+                    if (sites_b.len() == 0) continue;
 
-                    local st_b = this.FindBestStationSite(cons_loc, prod_loc, cargo_id, false, null);
-                    if (st_b == null) continue;
-
-                    AILog.Info("[Rail] Testing freight railway: " + AIIndustry.GetName(prod_id) + " -> " + AIIndustry.GetName(cons_id));
-                    if (this.BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, true, prod_id, cons_id)) {
+                    AILog.Info("[Rail] Comparing " + (sites_a.len() * sites_b.len()) + " freight station/approach combinations: " + AIIndustry.GetName(prod_id) + " -> " + AIIndustry.GetName(cons_id));
+                    if (this.BuildSignaledDoubleTrackRailway(sites_a, sites_b, cargo_id, loco_id, wagon_id, true, prod_id, cons_id)) {
                         return true;
                     }
                 }
@@ -129,52 +129,24 @@
         return false;
     }
 
-    function BuildSignaledDoubleTrackRailway(st_a, st_b, cargo_id, loco_id, wagon_id, full_load, origin_ref = null, destination_ref = null) {
-        local path1 = this.FindRailPath(st_a.lead1, st_a.exit1, st_b.lead1, st_b.exit1, []);
-        if (typeof(path1) != "instance") { AILog.Warning("[Rail] Outbound route blocked."); return false; }
-        local path2 = this.FindRailPath(st_b.lead2, st_b.exit2, st_a.lead2, st_a.exit2, []);
-        if (typeof(path2) != "instance") { AILog.Warning("[Rail] Return route blocked."); return false; }
-
-        // Dry-run includes signals and the depot throat.
-        {
-            local test = AITestMode();
-            if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) return false;
-            if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) return false;
-            if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1)) return false;
-            if (!AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2)) return false;
-            if (!AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1)) return false;
-            if (!AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) return false;
-            if (!this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, true)) return false;
-            if (!this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, true)) return false;
-            if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1)) return false;
-            if (!AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1)) return false;
-            if (!AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) return false;
+    function BuildSignaledDoubleTrackRailway(sites_a, sites_b, cargo_id, loco_id, wagon_id, full_load, origin_ref = null, destination_ref = null) {
+        local candidate = this.route_planner.SelectBest(sites_a, sites_b);
+        if (candidate == null) {
+            AILog.Warning("[Rail Planner] No complete, non-overlapping, affordable route candidate passed dry-run validation.");
+            return false;
         }
 
-        // Real construction checks every critical command. Failed real builds are
-        // marked incomplete rather than being announced as a working route.
-        if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) {
-            AILog.Warning("[Rail] Origin station build failed: " + AIError.GetLastErrorString()); return false;
-        }
-        if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) {
-            AILog.Warning("[Rail] Destination station build failed; origin remains for recovery."); return false;
-        }
-        if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1) ||
-            !AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2) ||
-            !AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1) ||
-            !AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) {
-            AILog.Warning("[Rail] Station throat construction failed."); return false;
-        }
-        if (!this.LayPathWithSignals(path1, st_a.exit1, st_b.exit1, true) ||
-            !this.LayPathWithSignals(path2, st_b.exit2, st_a.exit2, true)) {
-            AILog.Warning("[Rail] Track or signal placement failed."); return false;
-        }
-        if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1) ||
-            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1) ||
-            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) {
-            AILog.Warning("[Rail] Depot connection failed."); return false;
+        AILog.Info("[Rail Planner] Selected " + candidate.st_a.label + " -> " + candidate.st_b.label +
+            "; estimated infrastructure cost=" + candidate.estimated_cost +
+            "; route tiles=" + candidate.route_length + ".");
+
+        if (!this.BuildRailInfrastructure(candidate)) {
+            AILog.Warning("[Rail] Real construction diverged from the validated plan. Infrastructure may require recovery.");
+            return false;
         }
 
+        local st_a = candidate.st_a;
+        local st_b = candidate.st_b;
         local launched = 0;
         local launched_vehicles = [];
         for (local tr = 0; tr < 2; tr++) {
@@ -184,8 +156,6 @@
             for (local w = 0; w < 4; w++) {
                 local wagon = AIVehicle.BuildVehicle(st_a.depot, wagon_id);
                 if (!AIVehicle.IsValidVehicle(wagon)) break;
-                // MoveWagon uses -1 to attach the first wagon, then the index of
-                // the current last wagon to append subsequent wagons.
                 if (!AIVehicle.RefitVehicle(wagon, cargo_id) || !AIVehicle.MoveWagon(wagon, 0, train, wagon_count - 1)) {
                     AIVehicle.SellVehicle(wagon);
                     continue;
@@ -222,10 +192,65 @@
         return true;
     }
 
+    function BuildRailInfrastructure(candidate) {
+        local st_a = candidate.st_a;
+        local st_b = candidate.st_b;
+        if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) {
+            AILog.Warning("[Rail] Origin station build failed: " + AIError.GetLastErrorString()); return false;
+        }
+        if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) {
+            AILog.Warning("[Rail] Destination station build failed; origin remains for recovery."); return false;
+        }
+        if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1) ||
+            !AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2) ||
+            !AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1) ||
+            !AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) {
+            AILog.Warning("[Rail] Station throat construction failed."); return false;
+        }
+        if (!this.LayPathWithSignals(candidate.path1, st_a.exit1, st_b.exit1, true) ||
+            !this.LayPathWithSignals(candidate.path2, st_b.exit2, st_a.exit2, true)) {
+            AILog.Warning("[Rail] Track, bridge, tunnel or signal placement failed."); return false;
+        }
+        if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1) ||
+            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1) ||
+            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) {
+            AILog.Warning("[Rail] Depot connection failed."); return false;
+        }
+        return true;
+    }
+
+    function TestRailInfrastructure(candidate) {
+        local valid = false;
+        local estimated_cost = 0;
+        {
+            local test_mode = AITestMode();
+            local accounting = AIAccounting();
+            valid = this.BuildRailInfrastructure(candidate);
+            estimated_cost = accounting.GetCosts();
+        }
+        if (!valid) return null;
+        return { cost = estimated_cost };
+    }
+
+    function GetPathTiles(path) {
+        local tiles = [];
+        local node = path;
+        while (node != null) {
+            tiles.append(node.GetTile());
+            node = node.GetParent();
+        }
+        return tiles;
+    }
+
     function FindRailPath(start_lead, start_exit, end_lead, end_exit, ignored_tiles) {
         local pf = RailPathFinder();
-        pf.cost.turn = 100;
-        pf.cost.slope = 150;
+        pf.cost.turn = 180;
+        pf.cost.slope = 250;
+        pf.cost.bridge_per_tile = 200;
+        pf.cost.tunnel_per_tile = 180;
+        pf.cost.coast = 80;
+        pf.cost.max_bridge_length = 10;
+        pf.cost.max_tunnel_length = 12;
         pf.InitializePath([[start_lead, start_exit]], [[end_lead, end_exit]], ignored_tiles);
 
         local path = false;
@@ -260,7 +285,8 @@
             if (AIMap.DistanceManhattan(prev, curr) == 1 && AIMap.DistanceManhattan(curr, next) == 1) {
                 if (!AIRail.BuildRail(prev, curr, next)) return false;
 
-                if (place_signals && (i % 6 == 0) && !AIRail.IsRailStationTile(curr)) {
+                if (place_signals && (i % 6 == 0) && !AIRail.IsRailStationTile(curr) &&
+                    !AIBridge.IsBridgeTile(curr) && !AITunnel.IsTunnelTile(curr)) {
                     if (!AIRail.BuildSignal(curr, next, AIRail.SIGNALTYPE_PBS_ONEWAY)) return false;
                 }
             } else if (AIMap.DistanceManhattan(curr, next) > 1) {
@@ -279,38 +305,47 @@
         return true;
     }
 
-    // Evaluates all 4 exit orientations (East, West, South, North) ranked by direction toward target_tile!
-    function FindBestStationSite(center_tile, target_tile, cargo_id, is_producer, required_town_id) {
+    // Gather several valid station footprints and orientations. The route planner
+    // evaluates complete pairs instead of accepting the first locally valid site.
+    function FindStationSiteCandidates(center_tile, target_tile, cargo_id, is_producer, required_town_id, max_candidates = 4) {
+        local found = [];
         local cx = AIMap.GetTileX(center_tile);
         local cy = AIMap.GetTileY(center_tile);
         local tx = AIMap.GetTileX(target_tile);
         local ty = AIMap.GetTileY(target_tile);
         local cov = AIStation.GetCoverageRadius(AIStation.STATION_TRAIN);
-
-        // Order the 4 orientations so the one pointing closest toward target_tile is tested first
         local dirs = [
-            { label = "East",  dx = 1,  dy = 0,  score = (tx - cx) },
-            { label = "West",  dx = -1, dy = 0,  score = (cx - tx) },
-            { label = "South", dx = 0,  dy = 1,  score = (ty - cy) },
+            { label = "East",  dx = 1,  dy = 0, score = (tx - cx) },
+            { label = "West",  dx = -1, dy = 0, score = (cx - tx) },
+            { label = "South", dx = 0,  dy = 1, score = (ty - cy) },
             { label = "North", dx = 0,  dy = -1, score = (cy - ty) }
         ];
         dirs.sort(function(a, b) { if (b.score > a.score) return 1; if (b.score < a.score) return -1; return 0; });
 
-        for (local r = 2; r <= 9; r++) {
-            for (local x = cx - r; x <= cx + r; x++) {
-                for (local y = cy - r; y <= cy + r; y++) {
+        for (local r = 2; r <= 9 && found.len() < max_candidates; r++) {
+            for (local x = cx - r; x <= cx + r && found.len() < max_candidates; x++) {
+                for (local y = cy - r; y <= cy + r && found.len() < max_candidates; y++) {
                     local base_tile = AIMap.GetTileIndex(x, y);
                     if (!AIMap.IsValidTile(base_tile)) continue;
                     if (required_town_id != null && AITile.GetClosestTown(base_tile) != required_town_id) continue;
-
                     foreach (d in dirs) {
                         local site = this.TryBuildSiteAt(x, y, d, cargo_id, is_producer, cov);
-                        if (site != null) return site;
+                        if (site != null) {
+                            local duplicate = false;
+                            foreach (existing in found) if (existing.tile == site.tile && existing.dir == site.dir) duplicate = true;
+                            if (!duplicate) found.append(site);
+                            if (found.len() >= max_candidates) break;
+                        }
                     }
                 }
             }
         }
-        return null;
+        return found;
+    }
+
+    function FindBestStationSite(center_tile, target_tile, cargo_id, is_producer, required_town_id) {
+        local candidates = this.FindStationSiteCandidates(center_tile, target_tile, cargo_id, is_producer, required_town_id, 1);
+        return candidates.len() == 0 ? null : candidates[0];
     }
 
     function TryBuildSiteAt(x, y, d, cargo_id, is_producer, cov) {
