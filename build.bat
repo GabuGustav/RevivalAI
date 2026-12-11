@@ -8,7 +8,7 @@ set "DEST_DIR=%OPENTTD_AI_DEST%"
 set "TAR_PATH=%DEST_DIR%\RevivalAI.tar"
 set "LAST_STATE="
 set "TAR_EXE="
-set "CYGPATH_EXE=C:\Program Files\Git\usr\bin\cygpath.exe"
+set "GIT_USR_BIN=C:\Program Files\Git\usr\bin"
 set "TAR_SOURCE_DIR="
 set "TAR_ARCHIVE_PATH="
 
@@ -35,13 +35,15 @@ if not defined TAR_EXE (
     exit /b 1
 )
 
-if not exist "%CYGPATH_EXE%" (
-    echo [ERROR] cygpath.exe was not found at "%CYGPATH_EXE%".
+if not exist "%GIT_USR_BIN%\cygpath.exe" (
+    echo [ERROR] cygpath.exe was not found in Git for Windows.
     exit /b 1
 )
 
-for /f "delims=" %%P in ('"%CYGPATH_EXE%" -u "%SOURCE_DIR%"') do set "TAR_SOURCE_DIR=%%P"
-for /f "delims=" %%P in ('"%CYGPATH_EXE%" -u "%TAR_PATH%"') do set "TAR_ARCHIVE_PATH=%%P"
+rem Put Git for Windows utilities on PATH so FOR /F can invoke cygpath safely.
+set "PATH=%GIT_USR_BIN%;%PATH%"
+for /f "delims=" %%P in ('cygpath -u "%SOURCE_DIR%"') do set "TAR_SOURCE_DIR=%%P"
+for /f "delims=" %%P in ('cygpath -u "%TAR_PATH%"') do set "TAR_ARCHIVE_PATH=%%P"
 
 if not defined TAR_SOURCE_DIR (
     echo [ERROR] Could not convert the source directory for Git TAR.
