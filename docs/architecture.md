@@ -11,7 +11,8 @@
 | Strategy | `strategy_manager.nut` | Expansion/piggyback/retaliation selection |
 | Routes | `route_manager.nut` | Route inventory audit and lifecycle counts |
 | Fleet | `fleet_manager.nut` | Road/rail/air vehicle inventory |
-| Construction | `builder.nut`, `rail_builder.nut`, `air_builder.nut` | Transport execution |
+| Planning | `rail_planner.nut` | Candidate station/corridor discovery, paired route validation and cost ranking |
+| Construction | `builder.nut`, `rail_builder.nut`, `air_builder.nut` | Transport execution and service commissioning |
 
 ## Decision cycle
 1. Restore emergency liquidity only when cash falls below one-third of reserve.
@@ -25,7 +26,7 @@
 Rival detection is transient. A rival is an active provocation only while its station tiles remain inside the configured radius of one of our stations. Aggressive mode does not permanently disable expansion when no rival is present.
 
 ## Construction contract
-Builders must verify critical infrastructure commands, vehicle purchase, orders and startup. Road and air builders perform these checks and remove some failed assets. Rail construction checks dry-run and real commands, signals, consists, orders and train startup. A failed real rail build can still leave partial infrastructure; a complete rollback journal remains necessary.
+Builders must verify critical infrastructure commands, vehicle purchase, orders and startup. Road and air builders perform these checks and remove some failed assets. Rail construction compares multiple station footprints/orientations, plans separate outbound and return corridors, and uses complete AITestMode/AIAccounting infrastructure dry-runs to rank candidates by estimated cost. Bridges and tunnels are supported by the standard rail pathfinder. Real construction checks commands, signals, consists, orders and train startup. A failed real rail build can still leave partial infrastructure; a complete rollback journal remains necessary. Automated terrain shaping and four-track capacity expansion are not yet implemented.
 
 ## Route lifecycle
 The state module supports route records with statuses such as `candidate`, `approved`, `building`, `unverified`, `operational`, `needs_attention`, `recovering` and `retired`. Builders register routes after station IDs, primary vehicles, orders and startup have been checked. Reconciliation intersects the vehicles ordered to both route stations, so automatic vehicle renewal can replace vehicle IDs without permanently orphaning the route. Missing stations or a route with no active primary vehicles move the route to `needs_attention`; when both stations and a service vehicle are found again, it returns to `operational`. The registry is not yet a complete route profitability database.
