@@ -150,12 +150,30 @@ class RailBuilder {
             return false;
         }
 
-        if (!this.BuildRailInfrastructure(candidate)) {
-            AILog.Warning("[Rail] Real construction diverged from the validated plan. Infrastructure may require recovery.");
-            return false;
-        }
-
         local st_a = candidate.st_a;
+        local st_b = candidate.st_b;
+        local build_plan = {
+            station_a = st_a.tile, station_a_end = st_a.tile2,
+            station_b = st_b.tile, station_b_end = st_b.tile2,
+            depot_a = st_a.depot, depot_b = st_b.depot2,
+            corridor_a = this.GetPathTiles(candidate.path1),
+            corridor_b = this.GetPathTiles(candidate.path2)
+        };
+        local job_id = null;
+        if (this.company_state != null)
+            job_id = this.company_state.BeginConstruction("rail", origin_ref, destination_ref, build_plan);
+
+        if (!this.BuildRailInfrastructure(candidate, job_id)) {
+            local rollback_succeeded = (job_id != null) ? this.RollbackConstruction(job_id) : false;
+            if (job_id != null)
+                this.company_state.CompleteConstruction(job_id, false, "Infrastructure build failed after dry-run validation.", rollback_succeeded);
+            AILog.Warning("[Rail] Real construction diverged from the validated plan. Rollback " +
+                (rollback_succeeded ? "completed." : "was incomplete; recovery ledger retained."));
+            return !rollback_succeeded;
+        }
+        if (job_id != null) this.company_state.SetConstructionPhase(job_id, "commissioning");
+
+
         local st_b = candidate.st_b;
         local launched = 0;
         local launched_vehicles = [];
@@ -213,41 +231,103 @@ class RailBuilder {
         } else {
             AILog.Info("[Rail] Both directional corridor shuttles launched on " + st_a.label + " <-> " + st_b.label + ".");
         }
+        if (job_id != null) {
+            this.company_state.CompleteConstruction(job_id, launched == 2,
+                launched == 2 ? "Both corridor shuttles commissioned." : "Infrastructure built but paired train service is incomplete.",
+                false);
+        }
         return true;
     }
 
-    function BuildRailInfrastructure(candidate) {
+    function RecordBuildStep(job_id, step) {
+        if (job_id == null || this.company_state == null) return true;
+        return this.company_state.RecordConstructionStep(job_id, step);
+    }
+
+    function BuildTrackedRail(from, tile, to, job_id) {
+        if (AIRail.AreTilesConnected(from, tile, to)) return true;
+        if (!AIRail.BuildRail(from, tile, to)) return false;
+        this.RecordBuildStep(job_id, { kind = "rail", from = from, tile = tile, to = to });
+        return true;
+    }
+
+    function BuildRailInfrastructure(candidate, job_id = null) {
         local st_a = candidate.st_a;
         local st_b = candidate.st_b;
         if (!AIRail.BuildRailStation(st_a.tile, st_a.dir, st_a.num_plat, st_a.plat_len, AIStation.STATION_NEW)) {
             AILog.Warning("[Rail] Origin station build failed: " + AIError.GetLastErrorString()); return false;
         }
+        this.RecordBuildStep(job_id, { kind = "station", tile = st_a.tile, tile2 = st_a.tile2 });
         if (!AIRail.BuildRailStation(st_b.tile, st_b.dir, st_b.num_plat, st_b.plat_len, AIStation.STATION_NEW)) {
             AILog.Warning("[Rail] Destination station build failed; origin remains for recovery."); return false;
         }
-        if (!AIRail.BuildRail(st_a.prev1, st_a.exit1, st_a.lead1) ||
-            !AIRail.BuildRail(st_a.prev2, st_a.exit2, st_a.lead2) ||
-            !AIRail.BuildRail(st_b.prev1, st_b.exit1, st_b.lead1) ||
-            !AIRail.BuildRail(st_b.prev2, st_b.exit2, st_b.lead2)) {
+        this.RecordBuildStep(job_id, { kind = "station", tile = st_b.tile, tile2 = st_b.tile2 });
+
+        if (!this.BuildTrackedRail(st_a.prev1, st_a.exit1, st_a.lead1, job_id) ||
+            !this.BuildTrackedRail(st_a.prev2, st_a.exit2, st_a.lead2, job_id) ||
+            !this.BuildTrackedRail(st_b.prev1, st_b.exit1, st_b.lead1, job_id) ||
+            !this.BuildTrackedRail(st_b.prev2, st_b.exit2, st_b.lead2, job_id)) {
             AILog.Warning("[Rail] Station throat construction failed."); return false;
         }
-        if (!this.LayPathWithSignals(candidate.path1, st_a.exit1, st_b.exit1, true) ||
-            !this.LayPathWithSignals(candidate.path2, st_b.exit2, st_a.exit2, true)) {
+        if (!this.LayPathWithSignals(candidate.path1, st_a.exit1, st_b.exit1, true, job_id) ||
+            !this.LayPathWithSignals(candidate.path2, st_b.exit2, st_a.exit2, true, job_id)) {
             AILog.Warning("[Rail] Track, bridge, tunnel or signal placement failed."); return false;
         }
-        // One depot per corridor gives each shuttle a deterministic platform
-        // and prevents both trains from being commissioned onto the same track.
-        if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1) ||
-            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.prev1) ||
-            !AIRail.BuildRail(st_a.depot, st_a.exit1, st_a.lead1)) {
+
+        // One depot per corridor gives each shuttle a deterministic platform.
+        if (!AIRail.BuildRailDepot(st_a.depot, st_a.exit1)) {
+            AILog.Warning("[Rail] Origin depot build failed."); return false;
+        }
+        this.RecordBuildStep(job_id, { kind = "depot", tile = st_a.depot });
+        if (!this.BuildTrackedRail(st_a.depot, st_a.exit1, st_a.prev1, job_id) ||
+            !this.BuildTrackedRail(st_a.depot, st_a.exit1, st_a.lead1, job_id)) {
             AILog.Warning("[Rail] Origin depot connection failed."); return false;
         }
-        if (!AIRail.BuildRailDepot(st_b.depot2, st_b.exit2) ||
-            !AIRail.BuildRail(st_b.depot2, st_b.exit2, st_b.prev2) ||
-            !AIRail.BuildRail(st_b.depot2, st_b.exit2, st_b.lead2)) {
+
+        if (!AIRail.BuildRailDepot(st_b.depot2, st_b.exit2)) {
+            AILog.Warning("[Rail] Destination depot build failed."); return false;
+        }
+        this.RecordBuildStep(job_id, { kind = "depot", tile = st_b.depot2 });
+        if (!this.BuildTrackedRail(st_b.depot2, st_b.exit2, st_b.prev2, job_id) ||
+            !this.BuildTrackedRail(st_b.depot2, st_b.exit2, st_b.lead2, job_id)) {
             AILog.Warning("[Rail] Destination depot connection failed."); return false;
         }
         return true;
+    }
+
+    function RollbackConstruction(job_id) {
+        if (this.company_state == null) return false;
+        local job = this.company_state.GetConstructionJob(job_id);
+        if (job == null || !("built" in job) || typeof(job.built) != "array") return false;
+        local succeeded = true;
+
+        for (local i = job.built.len() - 1; i >= 0; i--) {
+            local step = job.built[i];
+            if (typeof(step) != "table" || !("kind" in step)) continue;
+            local removed = true;
+            if (step.kind == "signal") {
+                if (AIRail.GetSignalType(step.tile, step.front) != AIRail.SIGNALTYPE_NONE)
+                    removed = AIRail.RemoveSignal(step.tile, step.front);
+            } else if (step.kind == "rail") {
+                if (AIRail.AreTilesConnected(step.from, step.tile, step.to))
+                    removed = AIRail.RemoveRail(step.from, step.tile, step.to);
+            } else if (step.kind == "bridge") {
+                if (AIBridge.IsBridgeTile(step.tile)) removed = AIBridge.RemoveBridge(step.tile);
+            } else if (step.kind == "tunnel") {
+                if (AITunnel.IsTunnelTile(step.tile)) removed = AITunnel.RemoveTunnel(step.tile);
+            } else if (step.kind == "depot") {
+                if (AIRail.IsRailDepotTile(step.tile)) removed = AIRail.RemoveRailDepot(step.tile);
+            } else if (step.kind == "station") {
+                if (AIRail.IsRailStationTile(step.tile))
+                    removed = AIRail.RemoveRailStationTileRectangle(step.tile, step.tile2, false);
+            }
+            if (!removed) {
+                succeeded = false;
+                AILog.Warning("[Rail Recovery] Could not roll back " + step.kind + " at tile " +
+                    (("tile" in step) ? step.tile : -1) + ".");
+            }
+        }
+        return succeeded;
     }
 
     function TestRailInfrastructure(candidate) {
