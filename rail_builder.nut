@@ -156,8 +156,7 @@ class RailBuilder {
             station_a = st_a.tile, station_a_end = st_a.tile2,
             station_b = st_b.tile, station_b_end = st_b.tile2,
             depot_a = st_a.depot, depot_b = st_b.depot2,
-            corridor_a = this.GetPathTiles(candidate.path1),
-            corridor_b = this.GetPathTiles(candidate.path2)
+            estimated_cost = candidate.estimated_cost, route_length = candidate.route_length
         };
         local job_id = null;
         if (this.company_state != null)
@@ -188,6 +187,7 @@ class RailBuilder {
             local destination_order_flags = (full_load && tr == 1) ? AIOrder.OF_FULL_LOAD_ANY : AIOrder.OF_NONE;
             local train = AIVehicle.BuildVehicle(depot, loco_id);
             if (!AIVehicle.IsValidVehicle(train)) { AILog.Warning("[Rail] Locomotive purchase failed at endpoint " + tr + "."); break; }
+            this.RecordBuildStep(job_id, { kind = "vehicle", vehicle_id = train });
             local wagon_count = 0;
             for (local w = 0; w < 4; w++) {
                 local wagon = AIVehicle.BuildVehicle(depot, wagon_id);
@@ -315,6 +315,16 @@ class RailBuilder {
                 if (AITunnel.IsTunnelTile(step.tile)) removed = AITunnel.RemoveTunnel(step.tile);
             } else if (step.kind == "depot") {
                 if (AIRail.IsRailDepotTile(step.tile)) removed = AIRail.RemoveRailDepot(step.tile);
+            } else if (step.kind == "vehicle") {
+                if (AIVehicle.IsValidVehicle(step.vehicle_id)) {
+                    if (AIVehicle.IsInDepot(step.vehicle_id)) {
+                        if (AIVehicle.GetNumWagons(step.vehicle_id) > 0)
+                            AIVehicle.SellWagonChain(step.vehicle_id, 0);
+                        removed = AIVehicle.SellVehicle(step.vehicle_id);
+                    } else {
+                        removed = false;
+                    }
+                }
             } else if (step.kind == "station") {
                 if (AIRail.IsRailStationTile(step.tile))
                     removed = AIRail.RemoveRailStationTileRectangle(step.tile, step.tile2, false);
