@@ -8,17 +8,18 @@
     }
 
     function BuildAirportPair(hq_town_id, avoid_competitors) {
-        local airport_type = this.GetBestAvailableAirport();
-        if (airport_type == null) {
-            AILog.Info("[Air] No valid airport type available yet.");
+        local configuration = this.GetBestAirportConfiguration();
+        if (configuration == null) {
+            AILog.Info("[Air] No airport/aircraft combination is currently buildable.");
             return false;
         }
 
-        local plane_id = this.GetBestAircraft(airport_type);
-        if (plane_id == null) {
-            AILog.Info("[Air] No compatible aircraft available.");
-            return false;
-        }
+        local airport_type = configuration.airport_type;
+        local plane_id = configuration.plane_id;
+        AILog.Info("[Air] Cost-ranked selection: " + AIEngine.GetName(plane_id) +
+            "; annual aircraft running cost=" + configuration.aircraft_running_cost +
+            "; annual airport maintenance (pair)=" + configuration.airport_maintenance +
+            "; passenger capacity=" + AIEngine.GetCapacity(plane_id) + ".");
 
         // Ensure we can afford 2 airports + 1 aircraft + £500k buffer
         local total_cost = (AIAirport.GetPrice(airport_type) * 2) + AIEngine.GetPrice(plane_id) + 500000;
@@ -93,12 +94,43 @@
         return false;
     }
 
-    function GetBestAvailableAirport() {
-        local candidates = [AIAirport.AT_COMMUTER, AIAirport.AT_LARGE, AIAirport.AT_SMALL];
+    function GetBestAirportConfiguration() {
+        // Rank airport/aircraft combinations by useful passenger throughput
+        // per annual operating burden. Airport maintenance is charged every
+        // economy-month; aircraft running cost is already per economy-year.
+        local candidates = [
+            AIAirport.AT_SMALL,
+            AIAirport.AT_COMMUTER,
+            AIAirport.AT_LARGE,
+            AIAirport.AT_METROPOLITAN,
+            AIAirport.AT_INTERNATIONAL,
+            AIAirport.AT_INTERCON
+        ];
+        local best = null;
+        local best_score = -1.0;
         foreach (at in candidates) {
-            if (AIAirport.IsValidAirportType(at)) return at;
+            if (!AIAirport.IsValidAirportType(at)) continue;
+            local plane = this.GetBestAircraft(at);
+            if (plane == null) continue;
+            local airport_maintenance = AIAirport.GetMonthlyMaintenanceCost(at) * 24;
+            local aircraft_running = AIEngine.GetRunningCost(plane);
+            local annual_burden = airport_maintenance + aircraft_running +
+                (AIEngine.GetPrice(plane) / 5);
+            if (annual_burden <= 0) annual_burden = 1;
+            local throughput = AIEngine.GetCapacity(plane) * AIEngine.GetMaxSpeed(plane);
+            local score = throughput.tofloat() / annual_burden.tofloat();
+            if (score > best_score) {
+                best_score = score;
+                best = {
+                    airport_type = at,
+                    plane_id = plane,
+                    score = score,
+                    airport_maintenance = airport_maintenance,
+                    aircraft_running_cost = aircraft_running
+                };
+            }
         }
-        return null;
+        return best;
     }
 
     function FindFlatAirportSite(center_tile, airport_type, required_town_id) {
@@ -144,12 +176,25 @@
         if (airport_type == AIAirport.AT_SMALL || airport_type == AIAirport.AT_COMMUTER) {
             engines.KeepValue(AIAirport.PT_SMALL_PLANE);
         } else {
-            // Exclude helicopters for large runways unless no airplanes exist
+            // Do not use helicopters on runway airports.
             engines.RemoveValue(AIAirport.PT_HELICOPTER);
         }
-        engines.Valuate(AIEngine.GetMaxSpeed);
-        engines.Sort(AIList.SORT_BY_VALUE, false);
-        return engines.IsEmpty() ? null : engines.Begin();
+
+        local best = null;
+        local best_score = -1.0;
+        foreach (engine, _ in engines) {
+            local capacity = AIEngine.GetCapacity(engine);
+            local speed = AIEngine.GetMaxSpeed(engine);
+            local annual_burden = AIEngine.GetRunningCost(engine) +
+                (AIEngine.GetPrice(engine) / 5);
+            if (capacity <= 0 || speed <= 0 || annual_burden <= 0) continue;
+            local score = (capacity * speed).tofloat() / annual_burden.tofloat();
+            if (score > best_score) {
+                best_score = score;
+                best = engine;
+            }
+        }
+        return best;
     }
 
     function HasRivalStationNearby(center_tile, radius) {
