@@ -531,9 +531,13 @@ class RailBuilder {
 
         local w = is_x ? 3 : 2;
         local h = is_x ? 2 : 3;
+        // GetCargoProduction counts producers in the catchment area; it is
+        // not an acceptance score. A single industry is a valid producer, so
+        // requiring 8 here silently rejects almost every freight origin.
+        // Acceptance uses the documented 8-unit minimum.
         local val = is_producer ? AITile.GetCargoProduction(st_tile, cargo_id, w, h, cov)
                                 : AITile.GetCargoAcceptance(st_tile, cargo_id, w, h, cov);
-        if (val < 8) return null;
+        if (is_producer ? val < 1 : val < 8) return null;
 
         return {
             label = d.label,
