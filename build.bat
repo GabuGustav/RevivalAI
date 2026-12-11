@@ -57,7 +57,7 @@ if not exist "%DEST_DIR%" mkdir "%DEST_DIR%"
 :LOOP
 set "CURR_STATE="
 
-for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$root=$env:SOURCE_DIR; Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.FullName -notmatch '[\\\\/]\\.git[\\\\/]' -and $_.Extension -ne '.tar' } | Sort-Object FullName | ForEach-Object { '{0}|{1}|{2}' -f $_.FullName,$_.Length,$_.LastWriteTimeUtc.Ticks }"`) do (
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$root=$env:SOURCE_DIR; Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' -and $_.Extension -ne '.tar' } | Sort-Object FullName | ForEach-Object { '{0}|{1}|{2}' -f $_.FullName,$_.Length,$_.LastWriteTimeUtc.Ticks }"`) do (
     set "CURR_STATE=!CURR_STATE!%%S;"
 )
 
