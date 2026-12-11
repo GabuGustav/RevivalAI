@@ -128,10 +128,16 @@ class RevivalAI extends AIController {
             AILog.Info("[Strategy] Heartbeat: action=" + action +
                 ", cash=" + cash + ", loan=" + loan +
                 ", stations=" + stations_now +
-                ", bus=" + (this.economy.CanInvest(1200000, 600000) ? "ready" : "blocked") +
-                ", airport=" + (this.economy.CanInvest(3500000, 1500000) ? "ready" : "blocked") +
-                ", passenger rail=" + (this.economy.CanInvest(3000000, 1500000) ? "ready" : "blocked") +
-                ", freight rail=" + (this.economy.CanInvest(4000000, 1500000) ? "ready" : "blocked") + ".");
+                ", fleet=" + this.fleet.GetTotalCount() +
+                ", fleet_profit_last_year=" + this.fleet.GetProfitLastYear() +
+                ", unprofitable_vehicles=" + this.fleet.GetUnprofitableCount() +
+                ", road=" + (AIController.GetSetting("use_road") != 0 ? "enabled" : "disabled") +
+                ", air=" + (AIController.GetSetting("use_air") != 0 ? "enabled" : "disabled") +
+                ", rail=" + (AIController.GetSetting("use_rail") != 0 ? "enabled" : "disabled") +
+                ", bus_budget=" + (this.economy.CanInvest(1200000, 600000) ? "ready" : "blocked") +
+                ", airport_budget=" + (this.economy.CanInvest(3500000, 1500000) ? "ready" : "blocked") +
+                ", passenger_rail_budget=" + (this.economy.CanInvest(3000000, 1500000) ? "ready" : "blocked") +
+                ", freight_rail_budget=" + (this.economy.CanInvest(4000000, 1500000) ? "ready" : "blocked") + ".");
         }
         if (action == "retaliate") { this.RunRetaliation(); return; }
         if (action == "piggyback") { this.RunPiggyback(); return; }
@@ -141,18 +147,33 @@ class RevivalAI extends AIController {
         // be profitable even while an aircraft is temporarily loss-making.
 
         local balance = this.economy.GetBalance();
-        this.rail_builder.UpgradeNetworkIfFeasible(balance);
+        if (AIController.GetSetting("use_rail") != 0)
+            this.rail_builder.UpgradeNetworkIfFeasible(balance);
+
         local station_count = AIStationList(AIStation.STATION_ANY).Count();
-        if (station_count < 4 && this.economy.CanInvest(1200000, 600000))
+        if (AIController.GetSetting("use_road") != 0 &&
+            station_count < 4 && this.economy.CanInvest(1200000, 600000)) {
             if (this.builder.BuildHQTownBusNetwork(this.hq_town_id)) return;
-        if (!this.airport_built && this.economy.CanInvest(3500000, 1500000))
-            if (this.air_builder.BuildAirportPair(this.hq_town_id, mode != 2)) { this.airport_built = true; return; }
-        if (this.economy.CanInvest(3000000, 1500000))
-            if (this.rail_builder.BuildTownToTownPassengerRail(this.hq_town_id, mode != 2)) return;
-        if (this.economy.CanInvest(4000000, 1500000)) this.rail_builder.BuildFreightRailRoute(mode != 2);
+        }
+
+        if (AIController.GetSetting("use_air") != 0 && !this.airport_built &&
+            this.economy.CanInvest(3500000, 1500000)) {
+            if (this.air_builder.BuildAirportPair(this.hq_town_id, mode != 2)) {
+                this.airport_built = true;
+                return;
+            }
+        }
+
+        if (AIController.GetSetting("use_rail") != 0) {
+            if (this.economy.CanInvest(3000000, 1500000) &&
+                this.rail_builder.BuildTownToTownPassengerRail(this.hq_town_id, mode != 2)) return;
+            if (this.economy.CanInvest(4000000, 1500000))
+                this.rail_builder.BuildFreightRailRoute(mode != 2);
+        }
     }
 
     function RunPiggyback() {
+        if (AIController.GetSetting("use_road") == 0) return;
         local town_id = this.market.FindBestPiggybackTown(this.hq_town_id);
         if (town_id != null && this.economy.CanInvest(1200000, 600000)) this.builder.BuildPiggybackBusRoute(town_id);
     }
@@ -171,7 +192,8 @@ class RevivalAI extends AIController {
                     AILog.Warning("[Strategy] Acquired exclusive transport rights in " + AITown.GetName(town_id) + ".");
                 if (AITown.IsActionAvailable(town_id, AITown.TOWN_ACTION_ADVERTISE_LARGE))
                     AITown.PerformTownAction(town_id, AITown.TOWN_ACTION_ADVERTISE_LARGE);
-                if (this.economy.CanInvest(1200000, 600000)) this.builder.BuildPiggybackBusRoute(town_id);
+                if (AIController.GetSetting("use_road") != 0 &&
+                    this.economy.CanInvest(1200000, 600000)) this.builder.BuildPiggybackBusRoute(town_id);
                 return;
             }
         }
