@@ -94,6 +94,67 @@
         return false;
     }
 
+    function ManageUnprofitableRoutes(company_state) {
+        if (company_state == null) return;
+        foreach (route in company_state.routes) {
+            if (typeof(route) != "table" || !("mode" in route) || route.mode != "air") continue;
+            if (!("status" in route) || route.status == "retired") continue;
+
+            // Retire only a materially loss-making route. Route profit includes
+            // both aircraft profit and the annual maintenance of both airports.
+            if (route.status != "retiring" && "profit_last_year" in route &&
+                route.profit_last_year < -1000000) {
+                route.status = "retiring";
+                route.depot_command_sent <- false;
+                AILog.Warning("[Air] Retiring loss-making route " + route.id +
+                    "; previous-year net profit after airport maintenance=" + route.profit_last_year + ".");
+            }
+            if (route.status != "retiring") continue;
+
+            local active_vehicle = false;
+            if ("vehicles" in route && typeof(route.vehicles) == "array") {
+                foreach (vehicle_id in route.vehicles) {
+                    if (!AIVehicle.IsValidVehicle(vehicle_id)) continue;
+                    if (AIVehicle.IsStoppedInDepot(vehicle_id)) {
+                        if (AIVehicle.SellVehicle(vehicle_id)) {
+                            AILog.Info("[Air] Sold retired aircraft " + vehicle_id + ".");
+                            continue;
+                        }
+                        active_vehicle = true;
+                        continue;
+                    }
+
+                    active_vehicle = true;
+                    if (AIVehicle.IsInDepot(vehicle_id)) {
+                        AIVehicle.StartStopVehicle(vehicle_id);
+                    } else if (!route.depot_command_sent) {
+                        if (AIVehicle.SendVehicleToDepot(vehicle_id)) {
+                            route.depot_command_sent = true;
+                            AILog.Info("[Air] Sending retired aircraft " + vehicle_id + " to its hangar.");
+                        }
+                    }
+                }
+            }
+
+            if (active_vehicle) continue;
+            local airports_removed = true;
+            if ("stations" in route && typeof(route.stations) == "array") {
+                foreach (station_id in route.stations) {
+                    if (!AIStation.IsValidStation(station_id)) continue;
+                    local airport_tile = AIStation.GetLocation(station_id);
+                    if (AITile.IsStationTile(airport_tile) && !AIAirport.RemoveAirport(airport_tile)) {
+                        airports_removed = false;
+                        AILog.Warning("[Air] Could not remove an unused airport for retired route " + route.id + ".");
+                    }
+                }
+            }
+            if (airports_removed) {
+                route.status = "retired";
+                AILog.Warning("[Air] Retired route " + route.id + "; removed its airport infrastructure.");
+            }
+        }
+    }
+
     function GetBestAirportConfiguration() {
         // Rank airport/aircraft combinations by useful passenger throughput
         // per annual operating burden. Airport maintenance is charged every
