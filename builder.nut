@@ -1,8 +1,10 @@
 ﻿class RouteBuilder {
     company_id = null;
+    company_state = null;
 
-    constructor(comp_id) {
+    constructor(comp_id, state = null) {
         this.company_id = comp_id;
+        this.company_state = state;
     }
 
     function BuildHQTownBusNetwork(hq_town_id) {
@@ -38,24 +40,19 @@
         }
 
         local engine_id = this.GetBestRoadEngine(cargo_id);
-        if (engine_id == null) return false;
-
-        // Launch 2 buses (balanced capacity without flooding streets)
-        local first_bus = null;
-        for (local i = 0; i < 2; i++) {
-            local bus = AIVehicle.BuildVehicle(depot_tile, engine_id);
-            if (!AIVehicle.IsValidVehicle(bus)) break;
-            if (first_bus == null) {
-                first_bus = bus;
-                AIOrder.AppendOrder(bus, stop_a, AIOrder.OF_NONE);
-                AIOrder.AppendOrder(bus, stop_b, AIOrder.OF_NONE);
-            } else {
-                AIOrder.ShareOrders(bus, first_bus);
-            }
-            AIVehicle.StartStopVehicle(bus);
+        if (engine_id == null) {
+            AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
+            AILog.Warning("[HQ Bus] No compatible bus engine; rolled back route infrastructure.");
+            return false;
         }
-
-        AILog.Info("[HQ Bus] Launched 2 well-spaced buses in " + town_name + " (Dist: " + AIMap.DistanceManhattan(stop_a, stop_b) + " tiles)");
+        local buses = this.LaunchBusPair(depot_tile, engine_id, stop_a, stop_b);
+        if (buses == null || buses.len() == 0) {
+            AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
+            AILog.Warning("[HQ Bus] No bus entered service; rolled back route infrastructure.");
+            return false;
+        }
+        this.RegisterRoadRoute(hq_town_id, hq_town_id, stop_a, stop_b, buses);
+        AILog.Info("[HQ Bus] Route operational in " + town_name + " (Dist: " + AIMap.DistanceManhattan(stop_a, stop_b) + " tiles).");
         return true;
     }
 
@@ -88,23 +85,18 @@
         }
 
         local engine_id = this.GetBestRoadEngine(cargo_id);
-        if (engine_id == null) return false;
-
-        local first_bus = null;
-        for (local i = 0; i < 2; i++) {
-            local bus = AIVehicle.BuildVehicle(depot_tile, engine_id);
-            if (!AIVehicle.IsValidVehicle(bus)) break;
-            if (first_bus == null) {
-                first_bus = bus;
-                AIOrder.AppendOrder(bus, stop_a, AIOrder.OF_NONE);
-                AIOrder.AppendOrder(bus, stop_b, AIOrder.OF_NONE);
-            } else {
-                AIOrder.ShareOrders(bus, first_bus);
-            }
-            AIVehicle.StartStopVehicle(bus);
+        if (engine_id == null) {
+            AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
+            return false;
         }
-
-        AILog.Warning("[Poach] Launched 2 feeder buses into rival hub " + town_name);
+        local buses = this.LaunchBusPair(depot_tile, engine_id, stop_a, stop_b);
+        if (buses == null || buses.len() == 0) {
+            AIRoad.RemoveRoadStation(stop_a); AIRoad.RemoveRoadStation(stop_b); AIRoad.RemoveRoadDepot(depot_tile);
+            AILog.Warning("[Poach] No feeder bus entered service; rolled back route infrastructure.");
+            return false;
+        }
+        this.RegisterRoadRoute(town_id, town_id, stop_a, stop_b, buses);
+        AILog.Warning("[Poach] Feeder bus route operational in rival hub " + town_name);
         return true;
     }
 
@@ -171,8 +163,24 @@
                         local adj = AIMap.GetTileIndex(x + off[0], y + off[1]);
                         if (AIMap.IsValidTile(adj) && AIRoad.IsRoadTile(adj)) {
                             if (AIRoad.BuildRoadDepot(dep, adj)) {
-                                AIRoad.BuildRoad(dep, adj);
-                                return dep;
+                                // Building a depot may already create its entrance road
+                                // when the front tile is an existing road. Do not issue a
+                                // duplicate BuildRoad command: it can fail with
+                                // ERR_ALREADY_BUILT and make us remove a valid depot.
+                                local front = AIRoad.GetRoadDepotFrontTile(dep);
+                                if (front == adj && AIRoad.AreRoadTilesConnected(dep, front)) return dep;
+
+                                // Some map/road configurations leave the entrance
+                                // disconnected; build it only when it is actually missing.
+                                local connected = false;
+                                if (front == adj && AIRoad.BuildRoad(dep, front))
+                                    connected = AIRoad.AreRoadTilesConnected(dep, front);
+                                if (connected) return dep;
+
+                                local reason = AIError.GetLastErrorString();
+                                AILog.Warning("[HQ Bus] Depot entrance failed at tile " + dep +
+                                    " (front " + front + "): " + reason + ". Trying another site.");
+                                AIRoad.RemoveRoadDepot(dep);
                             }
                         }
                     }
@@ -180,6 +188,43 @@
             }
         }
         return null;
+    }
+
+    function LaunchBusPair(depot_tile, engine_id, stop_a, stop_b) {
+        local launched = [];
+        local first = AIVehicle.BuildVehicle(depot_tile, engine_id);
+        if (!AIVehicle.IsValidVehicle(first)) return null;
+        if (!AIOrder.AppendOrder(first, stop_a, AIOrder.OF_NONE) ||
+            !AIOrder.AppendOrder(first, stop_b, AIOrder.OF_NONE) ||
+            !AIVehicle.StartStopVehicle(first)) {
+            AIVehicle.SellVehicle(first);
+            return null;
+        }
+        launched.append(first);
+        local second = AIVehicle.BuildVehicle(depot_tile, engine_id);
+        if (AIVehicle.IsValidVehicle(second)) {
+            if (!AIOrder.ShareOrders(second, first) || !AIVehicle.StartStopVehicle(second)) {
+                AILog.Warning("[Road] Second bus failed to enter service; retaining first bus.");
+                AIVehicle.SellVehicle(second);
+            } else {
+                launched.append(second);
+            }
+        } else {
+            AILog.Warning("[Road] Second bus purchase failed; continuing with one bus.");
+        }
+        return launched;
+    }
+
+    function RegisterRoadRoute(origin, destination, stop_a, stop_b, vehicles) {
+        if (this.company_state == null) return;
+        local station_a = AIStation.GetStationID(stop_a);
+        local station_b = AIStation.GetStationID(stop_b);
+        if (!AIStation.IsValidStation(station_a) || !AIStation.IsValidStation(station_b)) {
+            AILog.Warning("[Road] Service started but station IDs could not be verified; route registry skipped.");
+            return;
+        }
+        local route_id = this.company_state.RegisterRoute("road", origin, destination, [station_a, station_b], vehicles);
+        if (route_id != null) this.company_state.SetRouteStatus(route_id, "operational");
     }
 
     function GetBestRoadEngine(cargo_id) {
@@ -198,7 +243,7 @@
         return cargos.IsEmpty() ? null : cargos.Begin();
     }
 
-    function FindRivalStationInTown(town_id) {
+    function FindRivalStationInTown(town_id, rival_company = null) {
         local center = AITown.GetLocation(town_id);
         local cx = AIMap.GetTileX(center);
         local cy = AIMap.GetTileY(center);
@@ -207,7 +252,8 @@
                 local t = AIMap.GetTileIndex(x, y);
                 if (!AIMap.IsValidTile(t)) continue;
                 local owner = AITile.GetOwner(t);
-                if (owner != this.company_id && owner != AICompany.COMPANY_INVALID && AITile.IsStationTile(t)) return t;
+                if (owner != this.company_id && owner != AICompany.COMPANY_INVALID &&
+                    (rival_company == null || owner == rival_company) && AITile.IsStationTile(t)) return t;
             }
         }
         return null;
