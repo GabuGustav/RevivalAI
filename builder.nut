@@ -163,7 +163,23 @@
                         local adj = AIMap.GetTileIndex(x + off[0], y + off[1]);
                         if (AIMap.IsValidTile(adj) && AIRoad.IsRoadTile(adj)) {
                             if (AIRoad.BuildRoadDepot(dep, adj)) {
-                                if (AIRoad.BuildRoad(dep, adj)) return dep;
+                                // Building a depot may already create its entrance road
+                                // when the front tile is an existing road. Do not issue a
+                                // duplicate BuildRoad command: it can fail with
+                                // ERR_ALREADY_BUILT and make us remove a valid depot.
+                                local front = AIRoad.GetRoadDepotFrontTile(dep);
+                                if (front == adj && AIRoad.AreRoadTilesConnected(dep, front)) return dep;
+
+                                // Some map/road configurations leave the entrance
+                                // disconnected; build it only when it is actually missing.
+                                local connected = false;
+                                if (front == adj && AIRoad.BuildRoad(dep, front))
+                                    connected = AIRoad.AreRoadTilesConnected(dep, front);
+                                if (connected) return dep;
+
+                                local reason = AIError.GetLastErrorString();
+                                AILog.Warning("[HQ Bus] Depot entrance failed at tile " + dep +
+                                    " (front " + front + "): " + reason + ". Trying another site.");
                                 AIRoad.RemoveRoadDepot(dep);
                             }
                         }
