@@ -60,7 +60,7 @@
     }
 
     function Start() {
-        GSLog.Info("Smart Idle Dominance Manager (v63 - Order-Verified Mail Truck Counter & Anti-Glitch Cap) active.");
+        GSLog.Info("Smart Idle Dominance Manager (v82 - ROI-Ranked Broad-Range Subsidy Hunter) active.");
         this.selling_vehicles = {};
     upgrade_cooldown = {};
     service_cooldown = {};
@@ -2833,8 +2833,10 @@
         return -1;
     }
 
-    // Scans GSSubsidyList for unawarded offers and builds them first for 1.5x-4x bonus payouts
+    // Evaluates ALL unawarded subsidies, ranks them highest-ROI first, and builds across broadened distance ranges
     function HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air) {
+        local candidates = [];
+
         foreach (sub_id, _ in GSSubsidyList()) {
             if (!GSSubsidy.IsValidSubsidy(sub_id) || GSSubsidy.IsAwarded(sub_id)) continue;
 
@@ -2844,31 +2846,57 @@
             local dst_type = GSSubsidy.GetDestinationType(sub_id);
             local dst_idx  = GSSubsidy.GetDestinationIndex(sub_id);
 
-            // 1. Town-to-Town Subsidy (Passengers or Mail)
+            // 1. Town-to-Town Subsidies (Air >= 45 tiles, Road <= 125 tiles)
             if (src_type == GSSubsidy.SPT_TOWN && dst_type == GSSubsidy.SPT_TOWN) {
                 if (!GSTown.IsValidTown(src_idx) || !GSTown.IsValidTown(dst_idx)) continue;
                 local dist = GSTile.GetDistanceManhattanToTile(GSTown.GetLocation(src_idx), GSTown.GetLocation(dst_idx));
+                local pop_weight = (GSTown.GetPopulation(src_idx) + GSTown.GetPopulation(dst_idx)) / 500;
 
-                // Long-distance passenger subsidy -> 9x11 Airport route
-                if (can_air && dist >= 75 && GSCargo.HasCargoClass(cargo, GSCargo.CC_PASSENGERS)) {
+                if (can_air && dist >= 45 && dist <= 320 && GSCargo.HasCargoClass(cargo, GSCargo.CC_PASSENGERS)) {
                     if (!this.TownHasOurAirport(src_idx) && !this.TownHasOurAirport(dst_idx)) {
-                        if (this.BuildSpecificAirSubsidy(src_idx, dst_idx, cargo, dist, min_cash, max_payback)) return true;
+                        local air_score = (GSCargo.GetCargoIncome(cargo, dist, 15) * 1.5) + pop_weight + (dist * 12);
+                        candidates.append({ mode = "air", src = src_idx, dst = dst_idx, cargo = cargo, dist = dist, score = air_score });
                     }
                 }
-                // Short/medium town subsidy -> Direct road bus/mail truck line
-                if (can_bus && dist <= 95) {
-                    if (this.BuildSpecificTownRoadSubsidy(src_idx, dst_idx, cargo, dist, min_cash, max_payback)) return true;
+                if (can_bus && dist >= 8 && dist <= 125) {
+                    local road_score = (GSCargo.GetCargoIncome(cargo, dist, 20) * 1.5) + pop_weight + (dist * 8);
+                    candidates.append({ mode = "town_road", src = src_idx, dst = dst_idx, cargo = cargo, dist = dist, score = road_score });
                 }
             }
 
-            // 2. Industry-to-Industry Cargo Subsidy
+            // 2. Industry-to-Industry Cargo Subsidies (12 to 140 tiles)
             if (can_cargo && src_type == GSSubsidy.SPT_INDUSTRY && dst_type == GSSubsidy.SPT_INDUSTRY) {
                 if (!GSIndustry.IsValidIndustry(src_idx) || !GSIndustry.IsValidIndustry(dst_idx)) continue;
                 if (this.IndustryHasOurTruckStop(src_idx)) continue;
                 local dist = GSTile.GetDistanceManhattanToTile(GSIndustry.GetLocation(src_idx), GSIndustry.GetLocation(dst_idx));
-                if (dist >= 15 && dist <= 105) {
-                    if (this.BuildSpecificIndustrySubsidy(src_idx, dst_idx, cargo, dist, min_cash, max_payback)) return true;
+                if (dist >= 12 && dist <= 140) {
+                    local prod = GSIndustry.GetLastMonthProduction(src_idx, cargo);
+                    local cargo_score = (GSCargo.GetCargoIncome(cargo, dist, 22) * 1.5) + (prod * 10) + (dist * 10);
+                    candidates.append({ mode = "industry", src = src_idx, dst = dst_idx, cargo = cargo, dist = dist, score = cargo_score });
                 }
+            }
+        }
+
+        if (candidates.len() == 0) return false;
+
+        // Sort candidates descending by ROI score so the highest-payout subsidy is always attempted first
+        for (local i = 0; i < candidates.len() - 1; i++) {
+            for (local j = i + 1; j < candidates.len(); j++) {
+                if (candidates[j].score > candidates[i].score) {
+                    local tmp = candidates[i];
+                    candidates[i] = candidates[j];
+                    candidates[j] = tmp;
+                }
+            }
+        }
+
+        foreach (cand in candidates) {
+            if (cand.mode == "air") {
+                if (this.BuildSpecificAirSubsidy(cand.src, cand.dst, cand.cargo, cand.dist, min_cash, max_payback)) return true;
+            } else if (cand.mode == "town_road") {
+                if (this.BuildSpecificTownRoadSubsidy(cand.src, cand.dst, cand.cargo, cand.dist, min_cash, max_payback)) return true;
+            } else if (cand.mode == "industry") {
+                if (this.BuildSpecificIndustrySubsidy(cand.src, cand.dst, cand.cargo, cand.dist, min_cash, max_payback)) return true;
             }
         }
         return false;
@@ -3026,6 +3054,7 @@
         return best_depot;
     }
 }
+
 
 
 
