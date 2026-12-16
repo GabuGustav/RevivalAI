@@ -60,7 +60,7 @@
     }
 
     function Start() {
-        GSLog.Info("Smart Idle Dominance Manager (v88 - Maritime Tankers, Coastal Ferries & Full Empire Bot) active.");
+        GSLog.Info("Smart Idle Dominance Manager (v89.2 - Maritime & Sub-Arctic/Desert Full Empire) active.");
         this.selling_vehicles = {};
     upgrade_cooldown = {};
     service_cooldown = {};
@@ -122,7 +122,8 @@
 
                 if ((GSController.GetTick() - this.last_build_tick) > interval_ticks) {
                     this.last_build_tick = GSController.GetTick();
-                    if ((can_bus || can_cargo || can_air || can_ship) && this.HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air)) {
+                    local can_ship = true;
+                if ((can_bus || can_cargo || can_air || can_ship) && this.HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air)) {
                         this.RepayUnusedLoanCash(min_cash);
                         this.Sleep(150);
                         continue;
@@ -3571,6 +3572,7 @@
         return best_depot;
     }
 }
+
 
 
 
