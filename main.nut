@@ -1013,7 +1013,7 @@
                 break;
             }
             foreach (m_tile in mail_stops) {
-                if (this.IsRoadNetworkConnected(depot, m_tile)) {
+                if (this.IsRoadNetworkConnected(GSRoad.GetRoadDepotFrontTile(depot), m_tile)) {
                     GSOrder.AppendOrder(mt, m_tile, GSOrder.OF_NONE);
                 }
             }
@@ -1952,6 +1952,8 @@
 
     // Walks existing connected road tiles to verify true path connectivity between distant tiles
     function IsRoadNetworkConnected(start_tile, goal_tile) {
+        if (GSRoad.IsRoadDepotTile(start_tile)) start_tile = GSRoad.GetRoadDepotFrontTile(start_tile);
+        if (GSRoad.IsRoadDepotTile(goal_tile)) goal_tile = GSRoad.GetRoadDepotFrontTile(goal_tile);
         if (start_tile == goal_tile) return true;
         if (!GSRoad.IsRoadTile(start_tile) || !GSRoad.IsRoadTile(goal_tile)) return false;
 
@@ -2858,6 +2860,7 @@
         return best_depot;
     }
 }
+
 
 
 
