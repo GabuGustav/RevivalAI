@@ -46,6 +46,10 @@
         if (GSStation.IsValidStation(st_id)) {
             this.protected_stations[st_id] <- GSController.GetTick();
         }
+        local tid = GSTile.GetClosestTown(tile);
+        if (GSTown.IsValidTown(tid) && this.known_town_stop_counts.rawin(tid)) {
+            this.known_town_stop_counts[tid] = this.known_town_stop_counts[tid] + 1;
+        }
     }
 
     // Returns true if the station was placed manually by the player (not auto-built by the script)
@@ -639,13 +643,9 @@
 
             if (overlap_pairs.len() == 0) break;
 
-            // Pick one overlapping pair at random; if one is player-placed, delete the script-built one to preserve manual coverage
+            // Pick one overlapping pair at random and remove one of the two stops
             local chosen_pair = overlap_pairs[GSBase.RandRange(overlap_pairs.len())];
-            local st0_manual = this.IsPlayerManualStation(chosen_pair[0]);
-            local st1_manual = this.IsPlayerManualStation(chosen_pair[1]);
             local victim_st = chosen_pair[GSBase.RandRange(2)];
-            if (st0_manual && !st1_manual) victim_st = chosen_pair[1];
-            else if (st1_manual && !st0_manual) victim_st = chosen_pair[0];
             local victim_tile = GSStation.GetLocation(victim_st);
 
             if (GSRoad.RemoveRoadStation(victim_tile)) {
@@ -980,11 +980,7 @@
 
             if (overlap_pairs.len() == 0) break;
             local chosen_pair = overlap_pairs[GSBase.RandRange(overlap_pairs.len())];
-            local m0_manual = this.IsPlayerManualStation(chosen_pair[0]);
-            local m1_manual = this.IsPlayerManualStation(chosen_pair[1]);
             local victim_st = chosen_pair[GSBase.RandRange(2)];
-            if (m0_manual && !m1_manual) victim_st = chosen_pair[1];
-            else if (m1_manual && !m0_manual) victim_st = chosen_pair[0];
             if (GSRoad.RemoveRoadStation(GSStation.GetLocation(victim_st))) {
                 deleted++;
             } else {
@@ -1773,7 +1769,7 @@
                         this.AssignUniqueRandomMailOrders(v_id, t_id, m_stops);
                     }
                 }
-                GSLog.Info("Integrated new manual stop(s) in " + GSTown.GetName(t_id) + " into pruning & vehicle routes!");
+                GSLog.Info("Updated routes & overlap check for new stop(s) in " + GSTown.GetName(t_id));
             } else {
                 this.known_town_stop_counts[t_id] = total_now;
             }
@@ -3022,6 +3018,7 @@
         return best_depot;
     }
 }
+
 
 
 
