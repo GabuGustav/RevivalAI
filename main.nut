@@ -582,21 +582,19 @@
         return best_w;
     }
 
-    // Scales bus stop allowance by +1 stop per 1,000 residents (up to 40 stops)
+    // Scales bus stop allowance by +2 stops per 5,000 residents (up to 40 stops)
     function GetTownStationCap(town_id) {
-        if (!GSTown.IsValidTown(town_id)) return 2;
+        if (!GSTown.IsValidTown(town_id)) return 4;
         local pop = GSTown.GetPopulation(town_id);
-        local cap = 2 + (pop / 1000);
-        if (cap < 2) cap = 2;
+        local cap = 4 + ((pop / 5000) * 2);
         return (cap > 40) ? 40 : cap;
     }
 
-    // Scales mail truck stop allowance by +1 stop per 1,000 residents (up to 30 stops)
+    // Scales mail truck stop allowance by +2 stops per 5,000 residents (up to 30 stops)
     function GetTownMailStationCap(town_id) {
         if (!GSTown.IsValidTown(town_id)) return 2;
         local pop = GSTown.GetPopulation(town_id);
-        local cap = 2 + (pop / 1000);
-        if (cap < 2) cap = 2;
+        local cap = 2 + ((pop / 5000) * 2);
         return (cap > 30) ? 30 : cap;
     }
 
@@ -1042,7 +1040,7 @@
         if (!GSEngine.IsValidEngine(best_mail_truck)) return false;
 
         // Every +1,000 pop milestone, prune overlapping 3x3 Mail pairs & refresh Mail Truck routes
-        local mail_tier = GSTown.GetPopulation(town_id) / 1000;
+        local mail_tier = GSTown.GetPopulation(town_id) / 5000;
         local needs_tier_refresh = (!this.mail_rebuilt_tier.rawin(town_id) || this.mail_rebuilt_tier[town_id] < mail_tier);
         if (needs_tier_refresh) {
             this.mail_rebuilt_tier[town_id] <- mail_tier;
@@ -1191,7 +1189,7 @@
         if (this.focus_town == -1) return;
         this.ExpandCityMailNetwork(this.focus_town, min_cash);
 
-        local pop_tier = GSTown.GetPopulation(this.focus_town) / 1000;
+        local pop_tier = GSTown.GetPopulation(this.focus_town) / 5000;
         if (!this.rebuilt_pop_tier.rawin(this.focus_town) || this.rebuilt_pop_tier[this.focus_town] < pop_tier) {
             this.rebuilt_pop_tier[this.focus_town] <- pop_tier;
             this.DoubleDownCityNetwork(this.focus_town, min_cash);
@@ -3024,6 +3022,7 @@
         return best_depot;
     }
 }
+
 
 
 
