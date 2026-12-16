@@ -16,6 +16,8 @@
     announced_routes = {};
     warned_caps = {};
     protected_stations = {};
+    script_built_tiles = {};
+    known_town_stop_counts = {};
     blocked_tiles = {};
     town_cooldown = {};
 
@@ -39,10 +41,18 @@
     }
 
     function MarkStationProtected(tile) {
+        this.script_built_tiles[tile] <- true;
         local st_id = GSStation.GetStationID(tile);
         if (GSStation.IsValidStation(st_id)) {
             this.protected_stations[st_id] <- GSController.GetTick();
         }
+    }
+
+    // Returns true if the station was placed manually by the player (not auto-built by the script)
+    function IsPlayerManualStation(st_id) {
+        if (!GSStation.IsValidStation(st_id)) return false;
+        local st_tile = GSStation.GetLocation(st_id);
+        return !this.script_built_tiles.rawin(st_tile);
     }
 
     function Start() {
@@ -631,9 +641,13 @@
 
             if (overlap_pairs.len() == 0) break;
 
-            // Pick one overlapping pair at random, then pick one of its two stations at random to delete
+            // Pick one overlapping pair at random; if one is player-placed, delete the script-built one to preserve manual coverage
             local chosen_pair = overlap_pairs[GSBase.RandRange(overlap_pairs.len())];
+            local st0_manual = this.IsPlayerManualStation(chosen_pair[0]);
+            local st1_manual = this.IsPlayerManualStation(chosen_pair[1]);
             local victim_st = chosen_pair[GSBase.RandRange(2)];
+            if (st0_manual && !st1_manual) victim_st = chosen_pair[1];
+            else if (st1_manual && !st0_manual) victim_st = chosen_pair[0];
             local victim_tile = GSStation.GetLocation(victim_st);
 
             if (GSRoad.RemoveRoadStation(victim_tile)) {
@@ -691,7 +705,7 @@
         // Append up to 8 unique reachable stops in this town (zero repeats, zero foreign-town stops)
         local used = {};
         local added = 0;
-        for (local idx = 0; idx < reachable.len() && added < 8; idx++) {
+        for (local idx = 0; idx < reachable.len() && added < 12; idx++) {
             local cand = reachable[idx];
             if (!used.rawin(cand) && GSTile.GetClosestTown(cand) == town_id) {
                 used[cand] <- true;
@@ -968,7 +982,11 @@
 
             if (overlap_pairs.len() == 0) break;
             local chosen_pair = overlap_pairs[GSBase.RandRange(overlap_pairs.len())];
+            local m0_manual = this.IsPlayerManualStation(chosen_pair[0]);
+            local m1_manual = this.IsPlayerManualStation(chosen_pair[1]);
             local victim_st = chosen_pair[GSBase.RandRange(2)];
+            if (m0_manual && !m1_manual) victim_st = chosen_pair[1];
+            else if (m1_manual && !m0_manual) victim_st = chosen_pair[0];
             if (GSRoad.RemoveRoadStation(GSStation.GetLocation(victim_st))) {
                 deleted++;
             } else {
@@ -1000,7 +1018,7 @@
         local veh_tile = GSVehicle.GetLocation(v_id);
         local used = {};
         local added = 0;
-        for (local idx = 0; idx < copy.len() && added < 8; idx++) {
+        for (local idx = 0; idx < copy.len() && added < 12; idx++) {
             local cand = copy[idx];
             if (!used.rawin(cand) && this.IsRoadNetworkConnected(veh_tile, cand)) {
                 used[cand] <- true;
@@ -1721,7 +1739,51 @@
         }
     }
 
+    // Detects whenever you manually place a new bus or truck stop mid-game, prunes 3x3 overlaps, and updates city routes
+    function DetectManualStopsAndRefreshRoutes() {
+        local mail_cargo = this.GetMailCargoID();
+        foreach (t_id, _ in GSTownList()) {
+            local b_stops = this.GetTownBusStopTiles(t_id);
+            local m_stops = GSCargo.IsValidCargo(mail_cargo) ? this.GetTownMailStopTiles(t_id, mail_cargo) : [];
+            local total_now = b_stops.len() + m_stops.len();
+
+            if (!this.known_town_stop_counts.rawin(t_id)) {
+                this.known_town_stop_counts[t_id] <- total_now;
+                continue;
+            }
+
+            if (total_now > this.known_town_stop_counts[t_id]) {
+                // A new stop was added (e.g. manually placed by player) -> run 3x3 overlap pruner & refresh routes
+                this.PruneOverlappingTownPairsRandomly(t_id);
+                if (GSCargo.IsValidCargo(mail_cargo)) {
+                    this.PruneOverlappingMailPairsRandomly(t_id, mail_cargo);
+                }
+
+                b_stops = this.GetTownBusStopTiles(t_id);
+                m_stops = GSCargo.IsValidCargo(mail_cargo) ? this.GetTownMailStopTiles(t_id, mail_cargo) : [];
+                this.known_town_stop_counts[t_id] = b_stops.len() + m_stops.len();
+
+                foreach (v_id, _ in GSVehicleList()) {
+                    if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD || this.HasTransferOrder(v_id)) continue;
+                    if (GSOrder.GetOrderCount(v_id) == 0 || !GSOrder.IsGotoStationOrder(v_id, 0)) continue;
+                    if (GSTile.GetClosestTown(GSOrder.GetOrderDestination(v_id, 0)) != t_id) continue;
+
+                    local p_cargo = this.GetPrimaryCargo(v_id);
+                    if (GSCargo.HasCargoClass(p_cargo, GSCargo.CC_PASSENGERS) && b_stops.len() >= 2) {
+                        this.AssignUniqueRandomTownOrders(v_id, t_id);
+                    } else if (p_cargo == mail_cargo && m_stops.len() >= 2) {
+                        this.AssignUniqueRandomMailOrders(v_id, t_id, m_stops);
+                    }
+                }
+                GSLog.Info("Integrated new manual stop(s) in " + GSTown.GetName(t_id) + " into pruning & vehicle routes!");
+            } else {
+                this.known_town_stop_counts[t_id] = total_now;
+            }
+        }
+    }
+
     function ManageFleet(min_cash, cargo_req, target_rat, max_route, upg_mode) {
+        this.DetectManualStopsAndRefreshRoutes();
         this.MaintainFleetReliability(min_cash);
         this.BoostHotStationsAndRatings(min_cash);
         this.OrganizeVehiclesIntoGroups();
@@ -2962,6 +3024,7 @@
         return best_depot;
     }
 }
+
 
 
 
