@@ -1176,6 +1176,10 @@
         return this.ImproveTownRatingWithTrees(town_id);
     }
 
+    function SupplyTownGrowthCargo(town_id, min_cash, max_payback) {
+        return false;
+    }
+
     function GrowFocusTownAndCompete(min_cash, max_payback) {
         if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) {
             this.TryRecycleLowestProfitVehicle(GSVehicle.VT_ROAD);
@@ -1935,8 +1939,8 @@
             local add_st   = (cur_st > 0)   ? ((st_yr.tofloat() / cur_st.tofloat()) * 4 * 1.25)            : 400;
             return (add_road + add_st).tointeger();
         } else if (v_type == GSVehicle.VT_WATER) {
-            local cur_water = GSInfrastructure.GetInfrastructurePieceCount(cid, GSInfrastructure.INFRASTRUCTURE_WATER);
-            local water_yr  = GSInfrastructure.GetMonthlyInfrastructureCosts(cid, GSInfrastructure.INFRASTRUCTURE_WATER) * 12;
+            local cur_water = GSInfrastructure.GetInfrastructurePieceCount(cid, GSInfrastructure.INFRASTRUCTURE_CANAL);
+            local water_yr  = GSInfrastructure.GetMonthlyInfrastructureCosts(cid, GSInfrastructure.INFRASTRUCTURE_CANAL) * 12;
             local add_water = (cur_water > 0) ? ((water_yr.tofloat() / cur_water.tofloat()) * new_pieces * 1.2) : (new_pieces * 45 + 1800);
             return add_water.tointeger();
         }
@@ -3572,6 +3576,7 @@
         return best_depot;
     }
 }
+
 
 
 
