@@ -60,7 +60,7 @@
     }
 
     function Start() {
-        GSLog.Info("Smart Idle Dominance Manager (v83 - Terraforming-Enabled Air Subsidy Builder) active.");
+        GSLog.Info("Smart Idle Dominance Manager (v85 - True Debt-Service & Realistic Air ROI) active.");
         this.selling_vehicles = {};
     upgrade_cooldown = {};
     service_cooldown = {};
@@ -1981,7 +1981,10 @@
         local cap = GSEngine.GetCapacity(best_plane);
         local transit_days = (dist * 20) / (speed > 0 ? speed : 200);
         if (transit_days < 4) transit_days = 4;
-        local raw_air_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * cap * 0.85) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_plane)) * 2;
+        local pop_sum = GSTown.GetPopulation(town_a) + GSTown.GetPopulation(town_b);
+        if (pop_sum < 8000) return false;
+        local load_factor = (pop_sum >= 20000) ? 0.75 : 0.55;
+        local raw_air_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * cap * load_factor) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_plane)) * 2;
         local annual_net = this.AdjustNetProfitForGameSettings(raw_air_net, GSVehicle.VT_AIR, 2, total_capex);
         if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return;
 
@@ -2996,6 +2999,13 @@
         return false;
     }
 
+    function FindFlatAirportSite(town_id, w, h, rad) {
+        local plot = this.FindBestAirportSiteWithCost(town_id, w, h, rad);
+        if (plot == null) return -1;
+        if (!this.TerraformAndVerifySite(plot, w, h)) return -1;
+        return plot.tile;
+    }
+
     function BuildSpecificAirSubsidy(town_a, town_b, pass_cargo, dist, min_cash, max_payback) {
         if (!this.HasVehicleSlot(GSVehicle.VT_AIR, 2)) return false;
         local airport_type = this.SelectBestAirportType();
@@ -3010,7 +3020,11 @@
         local transit_days = (dist * 20) / (speed > 0 ? speed : 200);
         if (transit_days < 4) transit_days = 4;
 
-        local annual_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * 1.5 * cap * 0.85) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_plane)) * 2;
+        local pop_sum = GSTown.GetPopulation(town_a) + GSTown.GetPopulation(town_b);
+        if (pop_sum < 8000) return false; // Small towns cannot fill 80+ seat aircraft profitably under infra maintenance
+        local load_factor = (pop_sum >= 20000) ? 0.75 : 0.55;
+        local raw_sub_air = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * 1.5 * cap * load_factor) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_plane)) * 2;
+        local annual_net = this.AdjustNetProfitForGameSettings(raw_sub_air, GSVehicle.VT_AIR, 2, total_capex);
         if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
 
         local res_w = this.TARGET_AP_WIDTH; local res_h = this.TARGET_AP_HEIGHT;
@@ -3054,6 +3068,8 @@
         return best_depot;
     }
 }
+
+
 
 
 
