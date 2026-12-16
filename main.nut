@@ -60,7 +60,7 @@
     }
 
     function Start() {
-        GSLog.Info("Smart Idle Dominance Manager (v85 - True Debt-Service & Realistic Air ROI) active.");
+        GSLog.Info("Smart Idle Dominance Manager (v88 - Maritime Tankers, Coastal Ferries & Full Empire Bot) active.");
         this.selling_vehicles = {};
     upgrade_cooldown = {};
     service_cooldown = {};
@@ -122,22 +122,26 @@
 
                 if ((GSController.GetTick() - this.last_build_tick) > interval_ticks) {
                     this.last_build_tick = GSController.GetTick();
-                    if ((can_bus || can_cargo || can_air) && this.HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air)) {
+                    if ((can_bus || can_cargo || can_air || can_ship) && this.HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air)) {
                         this.RepayUnusedLoanCash(min_cash);
                         this.Sleep(150);
                         continue;
                     }
-                    for (local attempt = 0; attempt < 3; attempt++) {
-                        local phase = (this.expand_phase + attempt) % 3;
+                    for (local attempt = 0; attempt < 4; attempt++) {
+                        local phase = (this.expand_phase + attempt) % 4;
                         if (phase == 0 && can_air) {
                             this.BuildProfitableAirRoute(min_cash, max_payback);
                             this.expand_phase = 1;
                             break;
-                        } else if (phase == 1 && can_cargo) {
-                            this.BuildProfitableCargoRoute(min_cash, max_payback);
+                        } else if (phase == 1 && can_ship) {
+                            this.BuildProfitableShipRoute(min_cash, max_payback);
                             this.expand_phase = 2;
                             break;
-                        } else if (phase == 2 && can_bus) {
+                        } else if (phase == 2 && can_cargo) {
+                            this.BuildProfitableCargoRoute(min_cash, max_payback);
+                            this.expand_phase = 3;
+                            break;
+                        } else if (phase == 3 && can_bus) {
                             this.GrowFocusTownAndCompete(min_cash, max_payback);
                             this.expand_phase = 0;
                             break;
@@ -811,7 +815,8 @@
                 continue;
             }
 
-            if (GSRoad.BuildDriveThroughRoadStation(new_spot, front, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) {
+            this.EnsureTownCouncilApproval(town_id);
+              if (GSRoad.BuildDriveThroughRoadStation(new_spot, front, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) {
                 this.MarkStationProtected(new_spot);
                 current_stops++;
             } else {
@@ -1061,7 +1066,8 @@
                     local front = this.GetAdjacentRoadTile(spot);
                     if (!GSMap.IsValidTile(front)) { this.blocked_tiles[spot] <- true; continue; }
 
-                    if (GSRoad.BuildDriveThroughRoadStation(spot, front, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) {
+                    this.EnsureTownCouncilApproval(town_id);
+                      if (GSRoad.BuildDriveThroughRoadStation(spot, front, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) {
                         this.MarkStationProtected(spot);
                         mail_stops.append(spot);
                     } else {
@@ -1157,6 +1163,18 @@
         return false;
     }
 
+    // Plants trees around town if Local Authority rating is Very Poor/Appalling or council attitude is Hostile
+    function EnsureTownCouncilApproval(town_id) {
+        if (!GSTown.IsValidTown(town_id)) return false;
+        local rating = GSTown.GetRating(town_id, GSCompany.COMPANY_FIRST);
+        local hostile_council = GSGameSettings.IsValid("difficulty.town_council_tolerance") && (GSGameSettings.GetValue("difficulty.town_council_tolerance") >= 2);
+
+        if (rating == GSTown.TOWN_RATING_NONE || rating >= GSTown.TOWN_RATING_MEDIOCRE || (!hostile_council && rating >= GSTown.TOWN_RATING_POOR)) {
+            return true;
+        }
+        return this.ImproveTownRatingWithTrees(town_id);
+    }
+
     function GrowFocusTownAndCompete(min_cash, max_payback) {
         if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) {
             this.TryRecycleLowestProfitVehicle(GSVehicle.VT_ROAD);
@@ -1188,6 +1206,7 @@
             }
         }
         if (this.focus_town == -1) return;
+        if (this.SupplyTownGrowthCargo(this.focus_town, min_cash, max_payback)) return;
         this.ExpandCityMailNetwork(this.focus_town, min_cash);
 
         local pop_tier = GSTown.GetPopulation(this.focus_town) / 5000;
@@ -1225,6 +1244,7 @@
         local front_b = this.GetAdjacentRoadTile(stop_b);
         if (!GSMap.IsValidTile(front_a) || !GSMap.IsValidTile(front_b)) return;
 
+        this.EnsureTownCouncilApproval(this.focus_town);
         if (!GSRoad.BuildDriveThroughRoadStation(stop_a, front_a, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) {
             this.blocked_tiles[stop_a] <- true;
             this.town_cooldown[this.focus_town] <- GSController.GetTick();
@@ -1595,6 +1615,7 @@
 
     last_rating_boost_tick = 0;
     advertised_towns = {};
+    funded_buildings_cooldown = {};
 
     // Dispatches fast 2-stop relief buses to overcrowded stops (>120 waiting or <68% rating) & runs Local Authority ads
     function CountCityBuses(town_id) {
@@ -1640,6 +1661,19 @@
                     if (GSTown.PerformTownAction(town_id, GSTown.TOWN_ACTION_BUILD_STATUE)) {
                         cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
                         GSLog.Info("Built Statue of Company Owner in " + GSTown.GetName(town_id) + " (+10% permanent rating boost)!");
+                    }
+                }
+            }
+
+            // 1b. Fund New Buildings every ~6 months (13,500 ticks) when town growth is set to Slow (1) and cash > min_cash + £250k
+            local slow_growth = GSGameSettings.IsValid("economy.town_growth_rate") && (GSGameSettings.GetValue("economy.town_growth_rate") == 1);
+            local fund_ready = (!this.funded_buildings_cooldown.rawin(town_id) || (now - this.funded_buildings_cooldown[town_id]) >= 13500);
+            if (slow_growth && GSTown.IsValidTown(town_id) && fund_ready && cash > (min_cash + 250000)) {
+                if (GSTown.IsActionAvailable(town_id, GSTown.TOWN_ACTION_FUND_BUILDINGS)) {
+                    if (GSTown.PerformTownAction(town_id, GSTown.TOWN_ACTION_FUND_BUILDINGS)) {
+                        this.funded_buildings_cooldown[town_id] <- now;
+                        cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+                        GSLog.Info("Funded New Buildings in " + GSTown.GetName(town_id) + " to accelerate slow-growth setting!");
                     }
                 }
             }
@@ -1899,8 +1933,35 @@
             local add_road = (cur_road > 0) ? ((road_yr.tofloat() / cur_road.tofloat()) * new_pieces * 1.25) : (new_pieces * 15);
             local add_st   = (cur_st > 0)   ? ((st_yr.tofloat() / cur_st.tofloat()) * 4 * 1.25)            : 400;
             return (add_road + add_st).tointeger();
+        } else if (v_type == GSVehicle.VT_WATER) {
+            local cur_water = GSInfrastructure.GetInfrastructurePieceCount(cid, GSInfrastructure.INFRASTRUCTURE_WATER);
+            local water_yr  = GSInfrastructure.GetMonthlyInfrastructureCosts(cid, GSInfrastructure.INFRASTRUCTURE_WATER) * 12;
+            local add_water = (cur_water > 0) ? ((water_yr.tofloat() / cur_water.tofloat()) * new_pieces * 1.2) : (new_pieces * 45 + 1800);
+            return add_water.tointeger();
         }
         return 0;
+    }
+
+    // Reads live difficulty.subsidy_multiplier (0=1.5x, 1=2.0x, 2=3.0x, 3=4.0x)
+    function GetLiveSubsidyMultiplier() {
+        if (GSGameSettings.IsValid("difficulty.subsidy_multiplier")) {
+            local val = GSGameSettings.GetValue("difficulty.subsidy_multiplier");
+            if (val == 0) return 1.5;
+            if (val == 1) return 2.0;
+            if (val == 2) return 3.0;
+            if (val >= 3) return 4.0;
+        }
+        return 1.5;
+    }
+
+    // Scales terraforming budgets dynamically with live inflation & construction cost difficulty
+    function GetTerraformingBudget(is_airport) {
+        local unit_cost = GSTile.GetBuildCost(GSTile.BT_TERRAFORM);
+        if (unit_cost <= 0) unit_cost = 100;
+        // Baseline 1950 Low-cost unit terraform is ~£80-£120; scale budget proportionally
+        local budget = is_airport ? (unit_cost * 3800) : (unit_cost * 320);
+        local min_cap = is_airport ? 450000 : 35000;
+        return (budget < min_cap) ? min_cap : budget;
     }
 
     function GetLiveInterestRatePercent() {
@@ -1935,6 +1996,448 @@
             true_net = true_net * 0.85;
         }
         return true_net;
+    }
+
+    // Finds a coast slope tile within radius of center_tile where GSMarine.BuildDock succeeds in GSTestMode()
+    function FindCoastDockSpot(center_tile, max_r) {
+        local cx = GSMap.GetTileX(center_tile);
+        local cy = GSMap.GetTileY(center_tile);
+
+        for (local r = 2; r <= max_r; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    if (abs(dx) != r && abs(dy) != r) continue;
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(t) || !GSTile.IsCoastTile(t)) continue;
+
+                    local test = GSTestMode();
+                    if (GSMarine.BuildDock(t, GSStation.STATION_NEW)) {
+                        return t;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Finds an open sea tile near water_tile to build a Ship Depot (GSMarine.BuildWaterDepot)
+    function BuildWaterDepotNear(water_tile) {
+        local cx = GSMap.GetTileX(water_tile);
+        local cy = GSMap.GetTileY(water_tile);
+        local offsets = [[1,0], [0,1], [-1,0], [0,-1]];
+
+        for (local r = 2; r <= 12; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    local t1 = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(t1) || !GSTile.IsWaterTile(t1) || GSTile.IsCoastTile(t1)) continue;
+
+                    foreach (off in offsets) {
+                        local t2 = GSMap.GetTileIndex(GSMap.GetTileX(t1) + off[0], GSMap.GetTileY(t1) + off[1]);
+                        if (GSMap.IsValidTile(t2) && GSTile.IsWaterTile(t2) && !GSTile.IsCoastTile(t2)) {
+                            if (GSMarine.BuildWaterDepot(t1, t2)) {
+                                return t1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Places navigation buoys every ~25 tiles along long sea routes so OpenTTD ship pathfinder stays fast & accurate
+    function AppendBuoyOrdersAlongRoute(v_id, start_water, end_water) {
+        local dist = GSTile.GetDistanceManhattanToTile(start_water, end_water);
+        local steps = dist / 25;
+        if (steps < 1) return 0;
+
+        local x1 = GSMap.GetTileX(start_water);
+        local y1 = GSMap.GetTileY(start_water);
+        local x2 = GSMap.GetTileX(end_water);
+        local y2 = GSMap.GetTileY(end_water);
+        local buoys_placed = 0;
+
+        for (local s = 1; s <= steps; s++) {
+            local bx = x1 + (((x2 - x1) * s) / (steps + 1));
+            local by = y1 + (((y2 - y1) * s) / (steps + 1));
+            local b_tile = GSMap.GetTileIndex(bx, by);
+
+            // Search 4-tile radius around midpoint for clean open water tile
+            local placed_tile = -1;
+            for (local r = 0; r <= 4 && placed_tile == -1; r++) {
+                for (local dx = -r; dx <= r && placed_tile == -1; dx++) {
+                    for (local dy = -r; dy <= r; dy++) {
+                        local cand = GSMap.GetTileIndex(bx + dx, by + dy);
+                        if (!GSMap.IsValidTile(cand) || !GSTile.IsWaterTile(cand) || GSTile.IsCoastTile(cand)) continue;
+                        if (GSMarine.IsBuoyTile(cand)) { placed_tile = cand; break; }
+                        if (GSMarine.BuildBuoy(cand)) { placed_tile = cand; buoys_placed++; break; }
+                    }
+                }
+            }
+            if (GSMap.IsValidTile(placed_tile)) {
+                GSOrder.AppendOrder(v_id, placed_tile, GSOrder.OF_NONE);
+            }
+        }
+        return buoys_placed;
+    }
+
+    // Builds profitable Offshore Oil Rig -> Refinery tanker routes OR Coastal Town-to-Town passenger ferry lines
+    function BuildProfitableShipRoute(min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_WATER, 2)) return;
+
+        // --- PRIORITY 1: Offshore Oil Rig -> Coastal Refinery (Oil Rigs already include a free neutral dock!) ---
+        local oil_cargo = -1;
+        foreach (cid, _ in GSCargoList()) {
+            if (GSCargo.GetCargoLabel(cid) == "OIL_") { oil_cargo = cid; break; }
+        }
+
+        if (GSCargo.IsValidCargo(oil_cargo)) {
+            local best_tanker = this.FindBestShipForCargo(oil_cargo);
+            if (GSEngine.IsValidEngine(best_tanker)) {
+                foreach (rig_id, _ in GSIndustryList()) {
+                    if (!GSIndustry.HasDock(rig_id)) continue; // Identifies offshore Oil Rigs with built-in docks!
+                    local prod = GSIndustry.GetLastMonthProduction(rig_id, oil_cargo);
+                    if (prod < 40) continue;
+
+                    local rig_dock = GSIndustry.GetDockLocation(rig_id);
+                    if (!GSMap.IsValidTile(rig_dock)) continue;
+
+                    // Skip if we already have tankers serving this rig
+                    local rig_st = GSStation.GetStationID(rig_dock);
+                    if (GSStation.IsValidStation(rig_st) && GSVehicleList_Station(rig_st).Count() > 0) continue;
+
+                    // Find a coastal Oil Refinery within 140 tiles
+                    foreach (ref_id, _ in GSIndustryList()) {
+                        if (ref_id == rig_id) continue;
+                        if (!GSIndustry.IsCargoAccepted(ref_id, oil_cargo)) continue;
+
+                        local ref_loc = GSIndustry.GetLocation(ref_id);
+                        local dist = GSTile.GetDistanceManhattanToTile(rig_dock, ref_loc);
+                        if (dist < 18 || dist > 140) continue;
+
+                        local shore_dock = this.FindCoastDockSpot(ref_loc, 10);
+                        if (!GSMap.IsValidTile(shore_dock)) continue;
+
+                        local speed = GSEngine.GetMaxSpeed(best_tanker);
+                        local cap = GSEngine.GetCapacity(best_tanker);
+                        local transit_days = (dist * 30) / (speed > 0 ? speed : 35);
+                        if (transit_days < 8) transit_days = 8;
+
+                        local total_capex = (GSEngine.GetPrice(best_tanker) * 2) + 32000;
+                        local raw_net = (((GSCargo.GetCargoIncome(oil_cargo, dist, transit_days) * cap * 0.95) * (365.0 / (transit_days * 2.5))) - GSEngine.GetRunningCost(best_tanker)) * 2;
+                        local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_WATER, (dist / 25) + 4, total_capex);
+
+                        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) continue;
+                        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+
+                        if (!GSMarine.BuildDock(shore_dock, GSStation.STATION_NEW)) continue;
+                        this.MarkStationProtected(shore_dock);
+
+                        local w_depot = this.BuildWaterDepotNear(shore_dock);
+                        if (!GSMap.IsValidTile(w_depot)) { GSMarine.RemoveDock(shore_dock); continue; }
+
+                        local s1 = GSVehicle.BuildVehicleWithRefit(w_depot, best_tanker, oil_cargo);
+                        if (GSVehicle.IsValidVehicle(s1)) {
+                            GSOrder.AppendOrder(s1, rig_dock, GSOrder.OF_FULL_LOAD_ANY);
+                            this.AppendBuoyOrdersAlongRoute(s1, rig_dock, shore_dock);
+                            GSOrder.AppendOrder(s1, shore_dock, GSOrder.OF_UNLOAD);
+                            if (GSOrder.GetOrderCount(s1) >= 2) {
+                                this.EnsureVehicleRunning(s1);
+                                local s2 = GSVehicle.CloneVehicle(w_depot, s1, true);
+                                if (GSVehicle.IsValidVehicle(s2)) this.EnsureVehicleRunning(s2);
+                                this.SendROIAdvisoryNews("Offshore Tanker Line: " + GSIndustry.GetName(rig_id) + " -> " + GSIndustry.GetName(ref_id), oil_cargo, shore_dock);
+                                return;
+                            } else {
+                                GSVehicle.SellVehicle(s1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- PRIORITY 2: Coastal City-to-City Passenger Ferry Route ---
+        local pass_cargo = this.GetPassengerCargoID();
+        if (!GSCargo.IsValidCargo(pass_cargo)) return;
+        local best_ferry = this.FindBestShipForCargo(pass_cargo);
+        if (!GSEngine.IsValidEngine(best_ferry)) return;
+
+        local towns = GSTownList();
+        towns.Valuate(GSTown.GetPopulation);
+        towns.Sort(GSList.SORT_BY_VALUE, false);
+
+        foreach (t1, pop1 in towns) {
+            if (pop1 < 1200) break;
+            local dock1 = this.FindCoastDockSpot(GSTown.GetLocation(t1), 10);
+            if (!GSMap.IsValidTile(dock1)) continue;
+
+            foreach (t2, pop2 in towns) {
+                if (t2 <= t1 || pop2 < 1200) continue;
+                local dock2 = this.FindCoastDockSpot(GSTown.GetLocation(t2), 10);
+                if (!GSMap.IsValidTile(dock2)) continue;
+
+                local dist = GSTile.GetDistanceManhattanToTile(dock1, dock2);
+                if (dist < 20 || dist > 110) continue;
+
+                local speed = GSEngine.GetMaxSpeed(best_ferry);
+                local cap = GSEngine.GetCapacity(best_ferry);
+                local transit_days = (dist * 30) / (speed > 0 ? speed : 35);
+                if (transit_days < 8) transit_days = 8;
+
+                local total_capex = (GSEngine.GetPrice(best_ferry) * 2) + 45000;
+                local raw_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * cap * 0.75) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_ferry)) * 2;
+                local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_WATER, (dist / 25) + 6, total_capex);
+
+                if (annual_net <= 0 || (total_capex / annual_net) > max_payback) continue;
+                if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+
+                if (!GSMarine.BuildDock(dock1, GSStation.STATION_NEW)) continue;
+                this.MarkStationProtected(dock1);
+                if (!GSMarine.BuildDock(dock2, GSStation.STATION_NEW)) { GSMarine.RemoveDock(dock1); continue; }
+                this.MarkStationProtected(dock2);
+
+                local w_depot = this.BuildWaterDepotNear(dock1);
+                if (!GSMap.IsValidTile(w_depot)) { GSMarine.RemoveDock(dock1); GSMarine.RemoveDock(dock2); continue; }
+
+                local f1 = GSVehicle.BuildVehicleWithRefit(w_depot, best_ferry, pass_cargo);
+                if (GSVehicle.IsValidVehicle(f1)) {
+                    GSOrder.AppendOrder(f1, dock1, GSOrder.OF_NONE);
+                    this.AppendBuoyOrdersAlongRoute(f1, dock1, dock2);
+                    GSOrder.AppendOrder(f1, dock2, GSOrder.OF_NONE);
+                    if (GSOrder.GetOrderCount(f1) >= 2) {
+                        this.EnsureVehicleRunning(f1);
+                        local f2 = GSVehicle.CloneVehicle(w_depot, f1, true);
+                        if (GSVehicle.IsValidVehicle(f2)) this.EnsureVehicleRunning(f2);
+                        this.SendROIAdvisoryNews("Coastal Ferry Line: " + GSTown.GetName(t1) + " <-> " + GSTown.GetName(t2), pass_cargo, dock1);
+                        return;
+                    } else {
+                        GSVehicle.SellVehicle(f1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Finds a coast slope tile within radius of center_tile where GSMarine.BuildDock succeeds in GSTestMode()
+    function FindCoastDockSpot(center_tile, max_r) {
+        local cx = GSMap.GetTileX(center_tile);
+        local cy = GSMap.GetTileY(center_tile);
+
+        for (local r = 2; r <= max_r; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    if (abs(dx) != r && abs(dy) != r) continue;
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(t) || !GSTile.IsCoastTile(t)) continue;
+
+                    local test = GSTestMode();
+                    if (GSMarine.BuildDock(t, GSStation.STATION_NEW)) {
+                        return t;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Finds an open sea tile near water_tile to build a Ship Depot (GSMarine.BuildWaterDepot)
+    function BuildWaterDepotNear(water_tile) {
+        local cx = GSMap.GetTileX(water_tile);
+        local cy = GSMap.GetTileY(water_tile);
+        local offsets = [[1,0], [0,1], [-1,0], [0,-1]];
+
+        for (local r = 2; r <= 12; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    local t1 = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(t1) || !GSTile.IsWaterTile(t1) || GSTile.IsCoastTile(t1)) continue;
+
+                    foreach (off in offsets) {
+                        local t2 = GSMap.GetTileIndex(GSMap.GetTileX(t1) + off[0], GSMap.GetTileY(t1) + off[1]);
+                        if (GSMap.IsValidTile(t2) && GSTile.IsWaterTile(t2) && !GSTile.IsCoastTile(t2)) {
+                            if (GSMarine.BuildWaterDepot(t1, t2)) {
+                                return t1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Places navigation buoys every ~25 tiles along long sea routes so OpenTTD ship pathfinder stays fast & accurate
+    function AppendBuoyOrdersAlongRoute(v_id, start_water, end_water) {
+        local dist = GSTile.GetDistanceManhattanToTile(start_water, end_water);
+        local steps = dist / 25;
+        if (steps < 1) return 0;
+
+        local x1 = GSMap.GetTileX(start_water);
+        local y1 = GSMap.GetTileY(start_water);
+        local x2 = GSMap.GetTileX(end_water);
+        local y2 = GSMap.GetTileY(end_water);
+        local buoys_placed = 0;
+
+        for (local s = 1; s <= steps; s++) {
+            local bx = x1 + (((x2 - x1) * s) / (steps + 1));
+            local by = y1 + (((y2 - y1) * s) / (steps + 1));
+            local b_tile = GSMap.GetTileIndex(bx, by);
+
+            // Search 4-tile radius around midpoint for clean open water tile
+            local placed_tile = -1;
+            for (local r = 0; r <= 4 && placed_tile == -1; r++) {
+                for (local dx = -r; dx <= r && placed_tile == -1; dx++) {
+                    for (local dy = -r; dy <= r; dy++) {
+                        local cand = GSMap.GetTileIndex(bx + dx, by + dy);
+                        if (!GSMap.IsValidTile(cand) || !GSTile.IsWaterTile(cand) || GSTile.IsCoastTile(cand)) continue;
+                        if (GSMarine.IsBuoyTile(cand)) { placed_tile = cand; break; }
+                        if (GSMarine.BuildBuoy(cand)) { placed_tile = cand; buoys_placed++; break; }
+                    }
+                }
+            }
+            if (GSMap.IsValidTile(placed_tile)) {
+                GSOrder.AppendOrder(v_id, placed_tile, GSOrder.OF_NONE);
+            }
+        }
+        return buoys_placed;
+    }
+
+    // Builds profitable Offshore Oil Rig -> Refinery tanker routes OR Coastal Town-to-Town passenger ferry lines
+    function BuildProfitableShipRoute(min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_WATER, 2)) return;
+
+        // --- PRIORITY 1: Offshore Oil Rig -> Coastal Refinery (Oil Rigs already include a free neutral dock!) ---
+        local oil_cargo = -1;
+        foreach (cid, _ in GSCargoList()) {
+            if (GSCargo.GetCargoLabel(cid) == "OIL_") { oil_cargo = cid; break; }
+        }
+
+        if (GSCargo.IsValidCargo(oil_cargo)) {
+            local best_tanker = this.FindBestShipForCargo(oil_cargo);
+            if (GSEngine.IsValidEngine(best_tanker)) {
+                foreach (rig_id, _ in GSIndustryList()) {
+                    if (!GSIndustry.HasDock(rig_id)) continue; // Identifies offshore Oil Rigs with built-in docks!
+                    local prod = GSIndustry.GetLastMonthProduction(rig_id, oil_cargo);
+                    if (prod < 40) continue;
+
+                    local rig_dock = GSIndustry.GetDockLocation(rig_id);
+                    if (!GSMap.IsValidTile(rig_dock)) continue;
+
+                    // Skip if we already have tankers serving this rig
+                    local rig_st = GSStation.GetStationID(rig_dock);
+                    if (GSStation.IsValidStation(rig_st) && GSVehicleList_Station(rig_st).Count() > 0) continue;
+
+                    // Find a coastal Oil Refinery within 140 tiles
+                    foreach (ref_id, _ in GSIndustryList()) {
+                        if (ref_id == rig_id) continue;
+                        if (!GSIndustry.IsCargoAccepted(ref_id, oil_cargo)) continue;
+
+                        local ref_loc = GSIndustry.GetLocation(ref_id);
+                        local dist = GSTile.GetDistanceManhattanToTile(rig_dock, ref_loc);
+                        if (dist < 18 || dist > 140) continue;
+
+                        local shore_dock = this.FindCoastDockSpot(ref_loc, 10);
+                        if (!GSMap.IsValidTile(shore_dock)) continue;
+
+                        local speed = GSEngine.GetMaxSpeed(best_tanker);
+                        local cap = GSEngine.GetCapacity(best_tanker);
+                        local transit_days = (dist * 30) / (speed > 0 ? speed : 35);
+                        if (transit_days < 8) transit_days = 8;
+
+                        local total_capex = (GSEngine.GetPrice(best_tanker) * 2) + 32000;
+                        local raw_net = (((GSCargo.GetCargoIncome(oil_cargo, dist, transit_days) * cap * 0.95) * (365.0 / (transit_days * 2.5))) - GSEngine.GetRunningCost(best_tanker)) * 2;
+                        local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_WATER, (dist / 25) + 4, total_capex);
+
+                        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) continue;
+                        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+
+                        if (!GSMarine.BuildDock(shore_dock, GSStation.STATION_NEW)) continue;
+                        this.MarkStationProtected(shore_dock);
+
+                        local w_depot = this.BuildWaterDepotNear(shore_dock);
+                        if (!GSMap.IsValidTile(w_depot)) { GSMarine.RemoveDock(shore_dock); continue; }
+
+                        local s1 = GSVehicle.BuildVehicleWithRefit(w_depot, best_tanker, oil_cargo);
+                        if (GSVehicle.IsValidVehicle(s1)) {
+                            GSOrder.AppendOrder(s1, rig_dock, GSOrder.OF_FULL_LOAD_ANY);
+                            this.AppendBuoyOrdersAlongRoute(s1, rig_dock, shore_dock);
+                            GSOrder.AppendOrder(s1, shore_dock, GSOrder.OF_UNLOAD);
+                            if (GSOrder.GetOrderCount(s1) >= 2) {
+                                this.EnsureVehicleRunning(s1);
+                                local s2 = GSVehicle.CloneVehicle(w_depot, s1, true);
+                                if (GSVehicle.IsValidVehicle(s2)) this.EnsureVehicleRunning(s2);
+                                this.SendROIAdvisoryNews("Offshore Tanker Line: " + GSIndustry.GetName(rig_id) + " -> " + GSIndustry.GetName(ref_id), oil_cargo, shore_dock);
+                                return;
+                            } else {
+                                GSVehicle.SellVehicle(s1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- PRIORITY 2: Coastal City-to-City Passenger Ferry Route ---
+        local pass_cargo = this.GetPassengerCargoID();
+        if (!GSCargo.IsValidCargo(pass_cargo)) return;
+        local best_ferry = this.FindBestShipForCargo(pass_cargo);
+        if (!GSEngine.IsValidEngine(best_ferry)) return;
+
+        local towns = GSTownList();
+        towns.Valuate(GSTown.GetPopulation);
+        towns.Sort(GSList.SORT_BY_VALUE, false);
+
+        foreach (t1, pop1 in towns) {
+            if (pop1 < 1200) break;
+            local dock1 = this.FindCoastDockSpot(GSTown.GetLocation(t1), 10);
+            if (!GSMap.IsValidTile(dock1)) continue;
+
+            foreach (t2, pop2 in towns) {
+                if (t2 <= t1 || pop2 < 1200) continue;
+                local dock2 = this.FindCoastDockSpot(GSTown.GetLocation(t2), 10);
+                if (!GSMap.IsValidTile(dock2)) continue;
+
+                local dist = GSTile.GetDistanceManhattanToTile(dock1, dock2);
+                if (dist < 20 || dist > 110) continue;
+
+                local speed = GSEngine.GetMaxSpeed(best_ferry);
+                local cap = GSEngine.GetCapacity(best_ferry);
+                local transit_days = (dist * 30) / (speed > 0 ? speed : 35);
+                if (transit_days < 8) transit_days = 8;
+
+                local total_capex = (GSEngine.GetPrice(best_ferry) * 2) + 45000;
+                local raw_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * cap * 0.75) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_ferry)) * 2;
+                local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_WATER, (dist / 25) + 6, total_capex);
+
+                if (annual_net <= 0 || (total_capex / annual_net) > max_payback) continue;
+                if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+
+                if (!GSMarine.BuildDock(dock1, GSStation.STATION_NEW)) continue;
+                this.MarkStationProtected(dock1);
+                if (!GSMarine.BuildDock(dock2, GSStation.STATION_NEW)) { GSMarine.RemoveDock(dock1); continue; }
+                this.MarkStationProtected(dock2);
+
+                local w_depot = this.BuildWaterDepotNear(dock1);
+                if (!GSMap.IsValidTile(w_depot)) { GSMarine.RemoveDock(dock1); GSMarine.RemoveDock(dock2); continue; }
+
+                local f1 = GSVehicle.BuildVehicleWithRefit(w_depot, best_ferry, pass_cargo);
+                if (GSVehicle.IsValidVehicle(f1)) {
+                    GSOrder.AppendOrder(f1, dock1, GSOrder.OF_NONE);
+                    this.AppendBuoyOrdersAlongRoute(f1, dock1, dock2);
+                    GSOrder.AppendOrder(f1, dock2, GSOrder.OF_NONE);
+                    if (GSOrder.GetOrderCount(f1) >= 2) {
+                        this.EnsureVehicleRunning(f1);
+                        local f2 = GSVehicle.CloneVehicle(w_depot, f1, true);
+                        if (GSVehicle.IsValidVehicle(f2)) this.EnsureVehicleRunning(f2);
+                        this.SendROIAdvisoryNews("Coastal Ferry Line: " + GSTown.GetName(t1) + " <-> " + GSTown.GetName(t2), pass_cargo, dock1);
+                        return;
+                    } else {
+                        GSVehicle.SellVehicle(f1);
+                    }
+                }
+            }
+        }
     }
 
     function BuildProfitableAirRoute(min_cash, max_payback) {
@@ -2411,7 +2914,7 @@
             }
         }
 
-        if (terraform_cost < 0 || terraform_cost > 450000) return null;
+        if (terraform_cost < 0 || terraform_cost > this.GetTerraformingBudget(true)) return null;
         return { tile = top_left, cost = terraform_cost, catch_score = acc + prod };
     }
 
@@ -2630,7 +3133,7 @@
         {
             local test = GSTestMode();
             local acc = GSAccounting();
-            if (GSTile.LevelTiles(tile, tile) && acc.GetCosts() >= 0 && acc.GetCosts() <= 35000) {
+            if (GSTile.LevelTiles(tile, tile) && acc.GetCosts() >= 0 && acc.GetCosts() <= this.GetTerraformingBudget(false)) {
                 can_level = true;
             }
         }
@@ -2857,12 +3360,12 @@
 
                 if (can_air && dist >= 45 && dist <= 320 && GSCargo.HasCargoClass(cargo, GSCargo.CC_PASSENGERS)) {
                     if (!this.TownHasOurAirport(src_idx) && !this.TownHasOurAirport(dst_idx)) {
-                        local air_score = (GSCargo.GetCargoIncome(cargo, dist, 15) * 1.5) + pop_weight + (dist * 12);
+                        local air_score = (GSCargo.GetCargoIncome(cargo, dist, 15) * this.GetLiveSubsidyMultiplier()) + pop_weight + (dist * 12);
                         candidates.append({ mode = "air", src = src_idx, dst = dst_idx, cargo = cargo, dist = dist, score = air_score });
                     }
                 }
                 if (can_bus && dist >= 8 && dist <= 125) {
-                    local road_score = (GSCargo.GetCargoIncome(cargo, dist, 20) * 1.5) + pop_weight + (dist * 8);
+                    local road_score = (GSCargo.GetCargoIncome(cargo, dist, 20) * this.GetLiveSubsidyMultiplier()) + pop_weight + (dist * 8);
                     candidates.append({ mode = "town_road", src = src_idx, dst = dst_idx, cargo = cargo, dist = dist, score = road_score });
                 }
             }
@@ -2874,7 +3377,7 @@
                 local dist = GSTile.GetDistanceManhattanToTile(GSIndustry.GetLocation(src_idx), GSIndustry.GetLocation(dst_idx));
                 if (dist >= 12 && dist <= 140) {
                     local prod = GSIndustry.GetLastMonthProduction(src_idx, cargo);
-                    local cargo_score = (GSCargo.GetCargoIncome(cargo, dist, 22) * 1.5) + (prod * 10) + (dist * 10);
+                    local cargo_score = (GSCargo.GetCargoIncome(cargo, dist, 22) * this.GetLiveSubsidyMultiplier()) + (prod * 10) + (dist * 10);
                     candidates.append({ mode = "industry", src = src_idx, dst = dst_idx, cargo = cargo, dist = dist, score = cargo_score });
                 }
             }
@@ -2917,7 +3420,7 @@
         if (transit_days < 5) transit_days = 5;
 
         // 1.5x subsidy bonus included in ROI check
-        local annual_net = (((GSCargo.GetCargoIncome(cargo_id, dist, transit_days) * 1.5 * cap * 0.80) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_veh)) * 2;
+        local annual_net = (((GSCargo.GetCargoIncome(cargo_id, dist, transit_days) * this.GetLiveSubsidyMultiplier() * cap * 0.80) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_veh)) * 2;
         if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
 
         GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
@@ -2965,7 +3468,7 @@
         local transit_days = (dist * 25) / (speed > 0 ? speed : 40);
         if (transit_days < 5) transit_days = 5;
 
-        local annual_net = (((GSCargo.GetCargoIncome(target_cargo, dist, transit_days) * 1.5 * cap * 0.90) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_truck)) * 2;
+        local annual_net = (((GSCargo.GetCargoIncome(target_cargo, dist, transit_days) * this.GetLiveSubsidyMultiplier() * cap * 0.90) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_truck)) * 2;
         if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
 
         GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
@@ -3023,7 +3526,7 @@
         local pop_sum = GSTown.GetPopulation(town_a) + GSTown.GetPopulation(town_b);
         if (pop_sum < 8000) return false; // Small towns cannot fill 80+ seat aircraft profitably under infra maintenance
         local load_factor = (pop_sum >= 20000) ? 0.75 : 0.55;
-        local raw_sub_air = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * 1.5 * cap * load_factor) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_plane)) * 2;
+        local raw_sub_air = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * this.GetLiveSubsidyMultiplier() * cap * load_factor) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_plane)) * 2;
         local annual_net = this.AdjustNetProfitForGameSettings(raw_sub_air, GSVehicle.VT_AIR, 2, total_capex);
         if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
 
@@ -3068,6 +3571,12 @@
         return best_depot;
     }
 }
+
+
+
+
+
+
 
 
 
