@@ -1,0 +1,2926 @@
+﻿class IdleBot extends GSController {
+    TARGET_AP_WIDTH  = 9;
+    TARGET_AP_HEIGHT = 11;
+    TARGET_TOWN_POP  = 1000000;
+
+    held_vehicles = {};
+    selling_vehicles = {};
+    upgrade_cooldown = {};
+    service_cooldown = {};
+    mail_town_cooldown = {};
+    last_build_tick = 0;
+    expand_phase = 0;
+    focus_town = -1;
+    known_competitors = {};
+    announced_routes = {};
+    warned_caps = {};
+    protected_stations = {};
+    blocked_tiles = {};
+    town_cooldown = {};
+
+    function Save() {
+        return { focus_town = this.focus_town, expand_phase = this.expand_phase };
+    }
+
+    function Load(version, data) {
+        if (data != null) {
+            if (data.rawin("focus_town")) this.focus_town = data.focus_town;
+            if (data.rawin("expand_phase")) this.expand_phase = data.expand_phase;
+        }
+    }
+
+    function ProtectAllExistingStations() {
+        local mode = GSCompanyMode(GSCompany.COMPANY_FIRST);
+        if (!GSCompanyMode.IsValid()) return;
+        foreach (st_id, _ in GSStationList(GSStation.STATION_ANY)) {
+            this.protected_stations[st_id] <- GSController.GetTick() + 9999999;
+        }
+    }
+
+    function MarkStationProtected(tile) {
+        local st_id = GSStation.GetStationID(tile);
+        if (GSStation.IsValidStation(st_id)) {
+            this.protected_stations[st_id] <- GSController.GetTick();
+        }
+    }
+
+    function Start() {
+        GSLog.Info("Smart Idle Dominance Manager (v63 - Order-Verified Mail Truck Counter & Anti-Glitch Cap) active.");
+        this.selling_vehicles = {};
+    upgrade_cooldown = {};
+    service_cooldown = {};
+    mail_town_cooldown = {};
+        this.rebuilding_towns = {};
+        this.ScanCompetitors();
+        this.ProtectAllExistingStations();
+
+        while (true) {
+            local mode = GSCompanyMode(GSCompany.COMPANY_FIRST);
+            if (GSCompanyMode.IsValid()) {
+                local min_cash    = GSController.GetSetting("min_cash_reserve") * 1000;
+                local cargo_req   = GSController.GetSetting("cargo_scale_thresh");
+                local target_rat  = GSController.GetSetting("target_station_rating");
+                local max_route   = GSController.GetSetting("max_veh_per_route");
+                local max_town_st = GSController.GetSetting("max_stations_per_town");
+                local bus_gap     = GSController.GetSetting("bus_min_spacing");
+                local upg_mode    = GSController.GetSetting("upgrade_mode");
+                local can_bus     = GSController.GetSetting("allow_expansion") == 1;
+                local can_cargo   = GSController.GetSetting("allow_cargo_expansion") == 1;
+                local can_air     = GSController.GetSetting("allow_air_expansion") == 1;
+                local max_payback = GSController.GetSetting("max_payback_years");
+
+                // Fallback when running inside an older .scn file whose header lacks newer settings
+                if (cargo_req < 50) cargo_req = 250;
+                if (target_rat < 50) target_rat = 72;
+                if (max_route < 1) max_route = 8;
+                if (max_town_st < 3) max_town_st = 4;
+                if (max_payback < 2) max_payback = 5;
+                if (!can_bus && !can_cargo && !can_air) {
+                    can_bus = true;
+                    can_cargo = true;
+                    can_air = true;
+                }
+
+                this.RepayLoanIfSurplus(min_cash);
+                this.CheckCompetitorBankruptcies(min_cash, max_payback);
+                this.PruneExcessTownStations(max_town_st);
+                this.ManageFleet(min_cash, cargo_req, target_rat, max_route, upg_mode);
+
+                if (GSController.GetSetting("autobuy_rail") == 1) {
+                    this.ActivateEmptyRailStations(min_cash, max_payback);
+                }
+                if (GSController.GetSetting("autobuy_air") == 1) {
+                    this.ActivateIdleAirports(min_cash);
+                }
+                if (GSController.GetSetting("autobuy_road") == 1) {
+                    this.ActivateEmptyRoadStations(min_cash);
+                    this.ActivateAllCityMailNetworks(min_cash);
+                }
+                this.CleanClusteredStations();
+                this.ProcessTownRebuilds();
+                if (bus_gap > 0) {
+                    this.PreventBusBunching(bus_gap);
+                }
+
+                local interval_ticks = (GSVehicleList().Count() == 0) ? 300 : 1500;
+
+                if ((GSController.GetTick() - this.last_build_tick) > interval_ticks) {
+                    this.last_build_tick = GSController.GetTick();
+                    for (local attempt = 0; attempt < 3; attempt++) {
+                        local phase = (this.expand_phase + attempt) % 3;
+                        if (phase == 0 && can_air) {
+                            this.BuildProfitableAirRoute(min_cash, max_payback);
+                            this.expand_phase = 1;
+                            break;
+                        } else if (phase == 1 && can_cargo) {
+                            this.BuildProfitableCargoRoute(min_cash, max_payback);
+                            this.expand_phase = 2;
+                            break;
+                        } else if (phase == 2 && can_bus) {
+                            this.GrowFocusTownAndCompete(min_cash, max_payback);
+                            this.expand_phase = 0;
+                            break;
+                        }
+                    }
+                    this.RepayUnusedLoanCash(40000);
+                }
+            }
+            this.Sleep(150);
+        }
+    }
+
+    function GetVehicleCapInfo(v_type) {
+        local setting_name = "";
+        local reserve_buffer = 2;
+        if (v_type == GSVehicle.VT_RAIL) { setting_name = "vehicle.max_trains"; reserve_buffer = 5; }
+        else if (v_type == GSVehicle.VT_ROAD) { setting_name = "vehicle.max_roadveh"; reserve_buffer = 4; }
+        else if (v_type == GSVehicle.VT_WATER) { setting_name = "vehicle.max_ships"; reserve_buffer = 2; }
+        else if (v_type == GSVehicle.VT_AIR) { setting_name = "vehicle.max_aircraft"; reserve_buffer = 2; }
+
+        local max_allowed = GSGameSettings.IsValid(setting_name) ? GSGameSettings.GetValue(setting_name) : 500;
+        local current_count = 0;
+        foreach (v_id, _ in GSVehicleList()) {
+            if (GSVehicle.GetVehicleType(v_id) == v_type) current_count++;
+        }
+        return {
+            current = current_count,
+            max = max_allowed,
+            usable_max = (max_allowed > reserve_buffer) ? (max_allowed - reserve_buffer) : max_allowed
+        };
+    }
+
+    function HasVehicleSlot(v_type, slots_needed) {
+        local info = this.GetVehicleCapInfo(v_type);
+        if ((info.current + slots_needed) <= info.usable_max) return true;
+        if (!this.warned_caps.rawin(v_type)) {
+            this.warned_caps[v_type] <- true;
+            GSLog.Info("Vehicle cap reached for type " + v_type + " (" + info.current + "/" + info.max + ").");
+        }
+        return false;
+    }
+
+    function TryRecycleLowestProfitVehicle(v_type) {
+        local worst_id = -1;
+        local worst_profit = 999999999;
+        foreach (v_id, _ in GSVehicleList()) {
+            if (GSVehicle.GetVehicleType(v_id) != v_type || this.HasTransferOrder(v_id) || (GSVehicle.GetAge(v_id) / 365) < 2) continue;
+            local prof = GSVehicle.GetProfitLastYear(v_id);
+            if (prof < worst_profit) {
+                worst_profit = prof;
+                worst_id = v_id;
+            }
+        }
+        if (worst_id != -1 && worst_profit < 5000) {
+            if (GSVehicle.GetState(worst_id) == GSVehicle.VS_IN_DEPOT) {
+                GSVehicle.SellVehicle(worst_id);
+                return true;
+            } else {
+                GSVehicle.SendVehicleToDepot(worst_id);
+            }
+        }
+        return false;
+    }
+
+    function SendROIAdvisoryNews(title_text, cargo_id, st_tile) {
+        if (this.announced_routes.rawin(title_text)) return;
+        this.announced_routes[title_text] <- true;
+        GSNews.Create(GSNews.NT_GENERAL, title_text, GSCompany.COMPANY_FIRST, GSNews.NR_TILE, st_tile);
+        GSLog.Info("[ROI NEWS] " + title_text);
+    }
+
+    function IsAutoBuyEnabled(v_type) {
+        if (v_type == GSVehicle.VT_RAIL) return GSController.GetSetting("autobuy_rail") == 1;
+        if (v_type == GSVehicle.VT_ROAD) return GSController.GetSetting("autobuy_road") == 1;
+        if (v_type == GSVehicle.VT_WATER) return GSController.GetSetting("autobuy_water") == 1;
+        if (v_type == GSVehicle.VT_AIR) return GSController.GetSetting("autobuy_air") == 1;
+        return false;
+    }
+
+    // Only repays loan chunks from genuine cash surplus ABOVE min_cash (£500k) + a £100k construction buffer
+    function RepayLoanIfSurplus(min_cash) {
+        local cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+        local loan = GSCompany.GetLoanAmount();
+        local interval = GSCompany.GetLoanInterval();
+        local safe_floor = min_cash + 100000;
+
+        if (loan > 0 && cash > (safe_floor + interval * 2)) {
+            GSCompany.SetLoanAmount(loan - interval);
+        }
+    }
+
+    function RepayUnusedLoanCash(keep_buffer) {
+        local cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+        local loan = GSCompany.GetLoanAmount();
+        local interval = GSCompany.GetLoanInterval();
+        while (loan > 0 && cash > (keep_buffer + interval)) {
+            loan -= interval;
+            cash -= interval;
+            GSCompany.SetLoanAmount(loan);
+        }
+    }
+
+    // Allows taking loans to maintain min_cash reserve + cover CAPEX whenever the build passes max_payback_years ROI
+    function EnsureOperatingProfitFunds(min_cash, capex_needed, roi_approved = false) {
+        local cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+        local loan = GSCompany.GetLoanAmount();
+
+        // Recognize OpenTTD Infinite Money mode (large negative balance with £0 loan)
+        if (cash < -500000 && loan == 0) return true;
+
+        // If cash already covers min_cash reserve + full capex, proceed without touching loans
+        if (cash >= (min_cash + capex_needed)) return true;
+
+        // Check quarterly operating profit (excluding capital expenses)
+        local q_inc = GSCompany.GetQuarterlyIncome(GSCompany.COMPANY_FIRST, GSCompany.CURRENT_QUARTER);
+        local q_exp = GSCompany.GetQuarterlyExpenses(GSCompany.COMPANY_FIRST, GSCompany.CURRENT_QUARTER);
+        local prev_inc = GSCompany.GetQuarterlyIncome(GSCompany.COMPANY_FIRST, 1);
+        local prev_exp = GSCompany.GetQuarterlyExpenses(GSCompany.COMPANY_FIRST, 1);
+        local op_profit = (q_inc - q_exp) > (prev_inc - prev_exp) ? (q_inc - q_exp) : (prev_inc - prev_exp);
+
+        // If quarterly operating profit alone covers this expense, wait for organic cash instead of borrowing
+        if (op_profit >= capex_needed && cash >= capex_needed) {
+            return true;
+        }
+
+        // Allow borrowing to cover both min_cash reserve & capex when project passes max_payback_years (or starter fleet)
+        if (roi_approved || GSVehicleList().Count() == 0) {
+            local target_cash = min_cash + capex_needed;
+            local shortfall = target_cash - cash;
+            local max_loan = GSCompany.GetMaxLoanAmount();
+            local interval = GSCompany.GetLoanInterval();
+            local new_loan = loan + (((shortfall / interval) + 1) * interval);
+            if (new_loan <= max_loan) {
+                GSCompany.SetLoanAmount(new_loan);
+                GSLog.Info("ROI-approved loan taken to preserve reserve + fund CAPEX (Loan: £" + new_loan + ")");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function ScanCompetitors() {
+        for (local c = GSCompany.COMPANY_FIRST + 1; c <= GSCompany.COMPANY_LAST; c++) {
+            if (GSCompany.ResolveCompanyID(c) != GSCompany.COMPANY_INVALID) {
+                this.known_competitors[c] <- GSCompany.GetName(c);
+            }
+        }
+    }
+
+    function CheckCompetitorBankruptcies(min_cash, max_payback) {
+        local closed_any = false;
+        local to_remove = [];
+        foreach (c_id, c_name in this.known_competitors) {
+            if (GSCompany.ResolveCompanyID(c_id) == GSCompany.COMPANY_INVALID) {
+                closed_any = true;
+                to_remove.append(c_id);
+            }
+        }
+        foreach (id in to_remove) delete this.known_competitors[id];
+        this.selling_vehicles = {};
+    upgrade_cooldown = {};
+    service_cooldown = {};
+    mail_town_cooldown = {};
+        this.rebuilding_towns = {};
+        this.ScanCompetitors();
+        this.ProtectAllExistingStations();
+        if (closed_any) {
+            this.focus_town = -1;
+            this.GrowFocusTownAndCompete(min_cash, max_payback);
+        }
+    }
+
+    function PruneExcessTownStations(max_town_st) {
+        local now = GSController.GetTick();
+        local road_stations = GSStationList(GSStation.STATION_BUS_STOP);
+        road_stations.AddList(GSStationList(GSStation.STATION_TRUCK_STOP));
+
+        foreach (t_id, _ in GSTownList()) {
+            local t_tile = GSTown.GetLocation(t_id);
+            local town_sts = [];
+            foreach (st_id, _ in road_stations) {
+                if (GSTile.GetDistanceManhattanToTile(t_tile, GSStation.GetLocation(st_id)) <= 45) {
+                    town_sts.append(st_id);
+                }
+            }
+            local effective_max_st = this.GetTownStationCap(t_id);
+            if (town_sts.len() > effective_max_st) {
+                foreach (st_id in town_sts) {
+                    if (this.protected_stations.rawin(st_id) && (now - this.protected_stations[st_id]) < 7500) continue;
+                    if (GSVehicleList_Station(st_id).Count() > 0) continue;
+
+                    local has_cargo = false;
+                    foreach (c_id, _ in GSCargoList()) {
+                        if (GSStation.GetCargoWaiting(st_id, c_id) > 0) {
+                            has_cargo = true;
+                            break;
+                        }
+                    }
+                    if (!has_cargo && GSRoad.RemoveRoadStation(GSStation.GetLocation(st_id))) {
+                        GSLog.Info("Pruned excess idle station in " + GSTown.GetName(t_id));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Finds pre-built bus/truck stops that currently have 0 vehicles, builds a depot, and launches 2 vehicles
+    // Launches 2 passenger aircraft between any existing airports that currently have 0 planes
+    function ActivateIdleAirports(min_cash) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_AIR, 2)) return;
+
+        local airports = GSStationList(GSStation.STATION_AIRPORT);
+        if (airports.Count() < 2) return;
+
+        local idle_aps = [];
+        foreach (st_id, _ in airports) {
+            if (GSVehicleList_Station(st_id).Count() == 0) {
+                idle_aps.append(st_id);
+            }
+        }
+        if (idle_aps.len() < 2) return;
+
+        local pass_cargo = this.GetPassengerCargoID();
+        // Use small-airport-safe filter (false = allow large planes if valid, fallback to small-safe)
+        local best_plane = this.FindBestAircraft(pass_cargo, false);
+        if (!GSEngine.IsValidEngine(best_plane)) best_plane = this.FindBestAircraft(pass_cargo, true);
+        if (!GSEngine.IsValidEngine(best_plane)) return;
+
+        for (local i = 0; i < idle_aps.len(); i++) {
+            for (local j = i + 1; j < idle_aps.len(); j++) {
+                local tile_a = GSStation.GetLocation(idle_aps[i]);
+                local tile_b = GSStation.GetLocation(idle_aps[j]);
+                local hangar_a = GSAirport.GetHangarOfAirport(tile_a);
+                if (!GSMap.IsValidTile(hangar_a)) continue;
+
+                local plane_cost = GSEngine.GetPrice(best_plane) * 2;
+                if (!this.EnsureOperatingProfitFunds(min_cash, plane_cost)) return;
+
+                local p1 = GSVehicle.BuildVehicle(hangar_a, best_plane);
+                if (GSVehicle.IsValidVehicle(p1)) {
+                    GSOrder.AppendOrder(p1, tile_a, GSOrder.OF_NONE);
+                    GSOrder.AppendOrder(p1, tile_b, GSOrder.OF_NONE);
+                    GSVehicle.StartStopVehicle(p1);
+
+                    local p2 = GSVehicle.CloneVehicle(hangar_a, p1, true);
+                    if (GSVehicle.IsValidVehicle(p2)) GSVehicle.StartStopVehicle(p2);
+
+                    this.SendROIAdvisoryNews("Activated idle airports: " + GSStation.GetName(idle_aps[i]) + " <-> " + GSStation.GetName(idle_aps[j]), pass_cargo, tile_a);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Removes redundant overlapping bus stops within 3 tiles of another stop in the same town
+    function CleanClusteredStations() {
+        local bus_sts = GSStationList(GSStation.STATION_BUS_STOP);
+        local st_ids = [];
+        foreach (st_id, _ in bus_sts) st_ids.append(st_id);
+
+        for (local i = 0; i < st_ids.len(); i++) {
+            for (local j = i + 1; j < st_ids.len(); j++) {
+                local st_a = st_ids[i];
+                local st_b = st_ids[j];
+                if (!GSStation.IsValidStation(st_a) || !GSStation.IsValidStation(st_b)) continue;
+
+                local t_a = GSStation.GetLocation(st_a);
+                local t_b = GSStation.GetLocation(st_b);
+                if (GSTile.GetDistanceManhattanToTile(t_a, t_b) <= 3) {
+                    local cnt_a = GSVehicleList_Station(st_a).Count();
+                    local cnt_b = GSVehicleList_Station(st_b).Count();
+                    // Never demolish a station that currently has vehicles assigned to it
+                    if (cnt_a > 0 && cnt_b > 0) continue;
+
+                    local victim = (cnt_b == 0) ? st_b : st_a;
+                    local v_tile = GSStation.GetLocation(victim);
+                    if (GSRoad.RemoveRoadStation(v_tile)) {
+                        GSLog.Info("Removed idle overlapping stop to improve spacing & cut upkeep.");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    function ActivateEmptyRoadStations(min_cash) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) return;
+
+        // 1. Activate idle Bus Stops
+        local bus_sts = GSStationList(GSStation.STATION_BUS_STOP);
+        local empty_bus = [];
+        foreach (st_id, _ in bus_sts) {
+            if (GSVehicleList_Station(st_id).Count() == 0) empty_bus.append(st_id);
+        }
+
+        if (empty_bus.len() >= 2) {
+            local pass_cargo = this.GetPassengerCargoID();
+            local best_bus = this.FindBestRoadVehicleForCargo(pass_cargo);
+            if (GSEngine.IsValidEngine(best_bus)) {
+                for (local i = 0; i < empty_bus.len(); i++) {
+                    for (local j = i + 1; j < empty_bus.len(); j++) {
+                        local tile_a = GSStation.GetLocation(empty_bus[i]);
+                        local tile_b = GSStation.GetLocation(empty_bus[j]);
+                        local dist = GSTile.GetDistanceManhattanToTile(tile_a, tile_b);
+                        if (dist < 3 || dist > 95) continue;
+                        if (!this.IsRoadNetworkConnected(tile_a, tile_b)) continue;
+
+                        local capex = (GSEngine.GetPrice(best_bus) * 2) + 6000;
+                        if (!this.EnsureOperatingProfitFunds(min_cash, capex, true)) return;
+
+                        local depot = this.BuildDepotNear(tile_a);
+                        if (!GSMap.IsValidTile(depot)) continue;
+
+                        local b1 = GSVehicle.BuildVehicle(depot, best_bus);
+                        if (!GSVehicle.IsValidVehicle(b1)) { GSLog.Info("Diag: BuildVehicle failed (" + GSError.GetLastErrorString() + ") for engine " + GSEngine.GetName(best_bus)); } else {
+                            local town_id = GSTile.GetClosestTown(tile_a);
+                            if (GSTown.IsValidTown(town_id) && this.GetTownBusStopTiles(town_id).len() >= 2) {
+                                this.AssignUniqueRandomTownOrders(b1, town_id);
+                            } else {
+                                GSOrder.AppendOrder(b1, tile_a, GSOrder.OF_NONE);
+                                GSOrder.AppendOrder(b1, tile_b, GSOrder.OF_NONE);
+                                GSVehicle.StartStopVehicle(b1);
+                            }
+                            local b2 = GSVehicle.CloneVehicle(depot, b1, true);
+                            if (GSVehicle.IsValidVehicle(b2)) {
+                                if (GSTown.IsValidTown(town_id) && this.GetTownBusStopTiles(town_id).len() >= 2) {
+                                    this.AssignUniqueRandomTownOrders(b2, town_id);
+                                } else {
+                                    GSVehicle.StartStopVehicle(b2);
+                                }
+                            }
+                            GSLog.Info("Activated idle bus line: " + GSStation.GetName(empty_bus[i]) + " <-> " + GSStation.GetName(empty_bus[j]));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function ActivateEmptyRailStations(min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_RAIL, 1)) return;
+        local rail_stations = GSStationList(GSStation.STATION_TRAIN);
+        if (rail_stations.Count() < 2) return;
+
+        local empty_stations = [];
+        foreach (st_id, _ in rail_stations) {
+            if (GSVehicleList_Station(st_id).Count() == 0) empty_stations.append(st_id);
+        }
+        if (empty_stations.len() < 2) return;
+
+        for (local i = 0; i < empty_stations.len(); i++) {
+            for (local j = i + 1; j < empty_stations.len(); j++) {
+                local st_a = empty_stations[i];
+                local st_b = empty_stations[j];
+                local tile_a = GSStation.GetLocation(st_a);
+                local tile_b = GSStation.GetLocation(st_b);
+                local depot = this.FindClosestDepot(tile_a, GSVehicle.VT_RAIL);
+                if (!GSMap.IsValidTile(depot) || GSTile.GetDistanceManhattanToTile(tile_a, depot) > 25) continue;
+
+                local best_cargo = this.FindBestCargoAtStation(st_a);
+                if (!GSCargo.IsValidCargo(best_cargo)) continue;
+                local rail_type = GSRail.GetRailType(depot);
+                local loco = this.FindBestTrainLoco(rail_type);
+                local wagon = this.FindBestTrainWagon(rail_type, best_cargo);
+                if (!GSEngine.IsValidEngine(loco) || !GSEngine.IsValidEngine(wagon)) continue;
+
+                local train_cost = GSEngine.GetPrice(loco) + (GSEngine.GetPrice(wagon) * 4);
+                if (!this.EnsureOperatingProfitFunds(min_cash, train_cost, true)) continue;
+
+                local train = GSVehicle.BuildVehicle(depot, loco);
+                if (GSVehicle.IsValidVehicle(train)) {
+                    for (local w = 0; w < 4; w++) {
+                        local wag = GSVehicle.BuildVehicle(depot, wagon);
+                        if (GSVehicle.IsValidVehicle(wag)) {
+                            GSVehicle.RefitVehicle(wag, best_cargo);
+                            GSVehicle.MoveWagon(wag, 0, train, 0);
+                        }
+                    }
+                    GSOrder.AppendOrder(train, tile_a, GSOrder.OF_FULL_LOAD_ANY);
+                    GSOrder.AppendOrder(train, tile_b, GSOrder.OF_UNLOAD);
+                    GSVehicle.StartStopVehicle(train);
+                    this.SendROIAdvisoryNews("Activated rail line (" + GSStation.GetName(st_a) + " -> " + GSStation.GetName(st_b) + ")", best_cargo, tile_a);
+                    return;
+                }
+            }
+        }
+    }
+
+    function FindBestCargoAtStation(st_a) {
+        local best_c = -1;
+        local best_wait = -1;
+        foreach (c_id, _ in GSCargoList()) {
+            local w = GSStation.GetCargoWaiting(st_a, c_id);
+            if (w > best_wait) { best_wait = w; best_c = c_id; }
+        }
+        return (best_wait > 0) ? best_c : this.GetPassengerCargoID();
+    }
+
+    function ScoreRailLocoNetEfficiency(e_id, upg_mode = 0) {
+        local spd = GSEngine.GetMaxSpeed(e_id);
+        local pwr = GSEngine.GetPower(e_id);
+        local run = GSEngine.GetRunningCost(e_id);
+        // Express mode (0) weights speed + power; Freight mode (1) weights pulling power for heavy wagons, minus running cost
+        if (upg_mode == 1) {
+            return (pwr * 16) + (spd * 90) - run;
+        }
+        return (spd * 220) + (pwr * 8) - run;
+    }
+
+    function ScoreShipNetEfficiency(e_id) {
+        local cap = GSEngine.GetCapacity(e_id);
+        local spd = GSEngine.GetMaxSpeed(e_id);
+        local run = GSEngine.GetRunningCost(e_id);
+        return (cap * spd * 18) - run;
+    }
+
+    function FindBestTrainLoco(rail_type) {
+        local upg_mode = GSController.GetSetting("upgrade_mode");
+        local best_e = -1;
+        local best_score = -999999999;
+        foreach (e_id, _ in GSEngineList(GSVehicle.VT_RAIL)) {
+            if (!GSEngine.IsBuildable(e_id) || GSEngine.IsWagon(e_id) || !GSEngine.HasPowerOnRail(e_id, rail_type)) continue;
+            local score = this.ScoreRailLocoNetEfficiency(e_id, upg_mode);
+            if (score > best_score) { best_score = score; best_e = e_id; }
+        }
+        return best_e;
+    }
+
+    function FindBestShipForCargo(cargo_id) {
+        local best_s = -1;
+        local best_score = -999999999;
+        foreach (e_id, _ in GSEngineList(GSVehicle.VT_WATER)) {
+            if (!GSEngine.IsBuildable(e_id)) continue;
+            if (GSEngine.GetCargoType(e_id) != cargo_id && !GSEngine.CanRefitCargo(e_id, cargo_id)) continue;
+            local score = this.ScoreShipNetEfficiency(e_id);
+            if (score > best_score) { best_score = score; best_s = e_id; }
+        }
+        return best_s;
+    }
+
+    function FindBestTrainWagon(rail_type, cargo_id) {
+        local best_w = -1;
+        local best_cap = -1;
+        foreach (e_id, _ in GSEngineList(GSVehicle.VT_RAIL)) {
+            if (!GSEngine.IsBuildable(e_id) || !GSEngine.IsWagon(e_id) || !GSEngine.CanRunOnRail(e_id, rail_type)) continue;
+            if (GSEngine.GetCargoType(e_id) != cargo_id && !GSEngine.CanRefitCargo(e_id, cargo_id)) continue;
+            if (GSEngine.GetCapacity(e_id) > best_cap) { best_cap = GSEngine.GetCapacity(e_id); best_w = e_id; }
+        }
+        return best_w;
+    }
+
+    // Scales station allowance by +2 stations per 5,000 residents up to 40 stops for 1,000,000-pop megacities
+    function GetTownStationCap(town_id) {
+        if (!GSTown.IsValidTown(town_id)) return 4;
+        local pop = GSTown.GetPopulation(town_id);
+        local cap = 4 + ((pop / 5000) * 2);
+        return (cap > 40) ? 40 : cap;
+    }
+
+    function CountOurStationsInTown(town_id) {
+        local count = 0;
+        foreach (st_id, _ in GSStationList(GSStation.STATION_ANY)) {
+            if (GSTile.GetClosestTown(GSStation.GetLocation(st_id)) == town_id) count++;
+        }
+        return count;
+    }
+
+    rebuilt_pop_tier = {};
+    rebuilding_towns = {};
+
+    // Iteratively finds pairs of bus stops inside each other's 3-tile catchment square and deletes one at random until none remain
+    function PruneOverlappingTownPairsRandomly(town_id) {
+        local t_tile = GSTown.GetLocation(town_id);
+        local max_r = 16 + ((GSTown.GetPopulation(town_id) / 5000) * 3); if (max_r > 48) max_r = 48;
+        local deleted_count = 0;
+
+        while (true) {
+            local town_bus_sts = [];
+            foreach (st_id, _ in GSStationList(GSStation.STATION_BUS_STOP)) {
+                if (GSTile.GetClosestTown(GSStation.GetLocation(st_id)) == town_id) {
+                    town_bus_sts.append(st_id);
+                }
+            }
+
+            // Collect all pairs whose 3-tile catchment squares overlap (Chebyshev distance <= 3)
+            local overlap_pairs = [];
+            for (local i = 0; i < town_bus_sts.len(); i++) {
+                for (local j = i + 1; j < town_bus_sts.len(); j++) {
+                    local ta = GSStation.GetLocation(town_bus_sts[i]);
+                    local tb = GSStation.GetLocation(town_bus_sts[j]);
+                    local dx = abs(GSMap.GetTileX(ta) - GSMap.GetTileX(tb));
+                    local dy = abs(GSMap.GetTileY(ta) - GSMap.GetTileY(tb));
+                    if (dx <= 3 && dy <= 3) {
+                        overlap_pairs.append([town_bus_sts[i], town_bus_sts[j]]);
+                    }
+                }
+            }
+
+            if (overlap_pairs.len() == 0) break;
+
+            // Pick one overlapping pair at random, then pick one of its two stations at random to delete
+            local chosen_pair = overlap_pairs[GSBase.RandRange(overlap_pairs.len())];
+            local victim_st = chosen_pair[GSBase.RandRange(2)];
+            local victim_tile = GSStation.GetLocation(victim_st);
+
+            if (GSRoad.RemoveRoadStation(victim_tile)) {
+                deleted_count++;
+            } else {
+                break;
+            }
+        }
+
+        if (deleted_count > 0) {
+            GSLog.Info("Pruned " + deleted_count + " overlapping bus stop(s) in " + GSTown.GetName(town_id) + " until zero overlapping pairs remained.");
+        }
+    }
+
+    // Collects ONLY bus stops that strictly belong to town_id (never bleeds into neighboring towns!)
+    function GetTownBusStopTiles(town_id) {
+        local tiles = [];
+        foreach (st_id, _ in GSStationList(GSStation.STATION_BUS_STOP)) {
+            local st_tile = GSStation.GetLocation(st_id);
+            if (GSTile.GetClosestTown(st_tile) == town_id) {
+                tiles.append(st_tile);
+            }
+        }
+        return tiles;
+    }
+
+    // Assigns a randomized non-repeating tour across ALL stops in town (up to 8 unique stops)
+    function AssignUniqueRandomTownOrders(v_id, town_id) {
+        local stop_tiles = this.GetTownBusStopTiles(town_id);
+        if (stop_tiles.len() < 2) return false;
+
+        // Fisher-Yates shuffle so every bus gets a unique randomized circuit with zero duplicate stops
+        for (local i = stop_tiles.len() - 1; i > 0; i--) {
+            local j = GSBase.RandRange(i + 1);
+            local tmp = stop_tiles[i];
+            stop_tiles[i] = stop_tiles[j];
+            stop_tiles[j] = tmp;
+        }
+
+        // Clear existing orders completely
+        for (local k = GSOrder.GetOrderCount(v_id) - 1; k >= 0; k--) {
+            GSOrder.RemoveOrder(v_id, k);
+        }
+
+        // Filter to stops physically reachable by road from the vehicle's current tile/depot
+        local veh_tile = GSVehicle.GetLocation(v_id);
+        local reachable = [];
+        foreach (st_t in stop_tiles) {
+            if (this.IsRoadNetworkConnected(veh_tile, st_t)) {
+                reachable.append(st_t);
+            }
+        }
+        if (reachable.len() < 2) reachable = stop_tiles;
+
+        // Append up to 8 unique reachable stops in this town (zero repeats, zero foreign-town stops)
+        local used = {};
+        local added = 0;
+        for (local idx = 0; idx < reachable.len() && added < 8; idx++) {
+            local cand = reachable[idx];
+            if (!used.rawin(cand) && GSTile.GetClosestTown(cand) == town_id) {
+                used[cand] <- true;
+                GSOrder.AppendOrder(v_id, cand, GSOrder.OF_NONE);
+                added++;
+            }
+        }
+
+        if (added >= 2) {
+            if (GSVehicle.GetState(v_id) == GSVehicle.VS_STOPPED || GSVehicle.GetState(v_id) == GSVehicle.VS_IN_DEPOT) {
+                GSVehicle.StartStopVehicle(v_id);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Waits for recalled town buses to physically enter the depot, then assigns their multi-stop orders & releases them
+    function ProcessTownRebuilds() {
+        local finished_towns = [];
+        local now = GSController.GetTick();
+
+        foreach (town_id, job in this.rebuilding_towns) {
+            local remaining = [];
+            local timed_out = (now - job.start_tick) > 1200;
+
+            foreach (v_id in job.buses) {
+                if (!GSVehicle.IsValidVehicle(v_id)) continue;
+                if (GSVehicle.GetState(v_id) == GSVehicle.VS_IN_DEPOT || timed_out) {
+                    this.AssignUniqueRandomTownOrders(v_id, town_id);
+                } else {
+                    // Re-issue depot order if vehicle is still en route
+                    GSVehicle.SendVehicleToDepot(v_id);
+                    remaining.append(v_id);
+                }
+            }
+
+            if (remaining.len() == 0) {
+                finished_towns.append(town_id);
+                GSLog.Info("All recalled buses in " + GSTown.GetName(town_id) + " re-routed across full multi-stop network!");
+            } else {
+                job.buses = remaining;
+            }
+        }
+
+        foreach (tid in finished_towns) {
+            delete this.rebuilding_towns[tid];
+        }
+    }
+
+    // Full Double-Down Rebuild: Recall town buses to depot -> Prune overlapping pairs -> Place new spaced stops -> Queue depot re-routing
+    function DoubleDownCityNetwork(town_id, min_cash) {
+        local t_tile = GSTown.GetLocation(town_id);
+        local max_r = 16 + ((GSTown.GetPopulation(town_id) / 5000) * 3); if (max_r > 48) max_r = 48;
+        local town_buses = [];
+
+        // 1. Recall all passenger buses serving this town to the depot
+        foreach (v_id, _ in GSVehicleList()) {
+            if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD) continue;
+            if (!GSCargo.HasCargoClass(this.GetPrimaryCargo(v_id), GSCargo.CC_PASSENGERS)) continue;
+            if (this.HasTransferOrder(v_id)) continue;
+
+            local serves_town = false;
+            for (local i = 0; i < GSOrder.GetOrderCount(v_id); i++) {
+                if (GSOrder.IsGotoStationOrder(v_id, i)) {
+                    if (GSTile.GetClosestTown(GSOrder.GetOrderDestination(v_id, i)) == town_id) {
+                        serves_town = true;
+                        break;
+                    }
+                }
+            }
+            if (serves_town) {
+                town_buses.append(v_id);
+            }
+        }
+
+        // 2. Iteratively prune pairs inside each other's 3x3 coverage square at random
+        this.PruneOverlappingTownPairsRandomly(town_id);
+
+        // 3. Place new spread-out stops up to the 5k-scaled station cap
+        local target_cap = this.GetTownStationCap(town_id);
+        local current_stops = this.GetTownBusStopTiles(town_id).len();
+        local pass_cargo = this.GetPassengerCargoID();
+        local best_bus = this.FindBestRoadVehicleForCargo(pass_cargo);
+
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        while (current_stops < target_cap) {
+            local new_spot = this.FindCompetitiveOrCentralRoadSpot(town_id, -1);
+            if (!GSMap.IsValidTile(new_spot)) break;
+
+            local existing = this.GetTownBusStopTiles(town_id);
+            if (existing.len() > 0 && !this.BuildSimpleRoad(existing[0], new_spot)) {
+                this.blocked_tiles[new_spot] <- true;
+                continue;
+            }
+
+            local front = this.GetAdjacentRoadTile(new_spot);
+            if (!GSMap.IsValidTile(front)) {
+                this.blocked_tiles[new_spot] <- true;
+                continue;
+            }
+
+            if (GSRoad.BuildDriveThroughRoadStation(new_spot, front, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) {
+                this.MarkStationProtected(new_spot);
+                current_stops++;
+            } else {
+                this.blocked_tiles[new_spot] <- true;
+            }
+        }
+
+        // 4. Reassign multi-stop tours directly on active town buses without halting them in depots
+        if (town_buses.len() > 0) {
+            foreach (v_id in town_buses) {
+                if (GSVehicle.IsValidVehicle(v_id)) {
+                    this.AssignUniqueRandomTownOrders(v_id, town_id);
+                    this.EnsureVehicleRunning(v_id);
+                }
+            }
+            GSLog.Info("Live-updated " + town_buses.len() + " buses in " + GSTown.GetName(town_id) + " across expanded stop network.");
+        }
+
+        // 5. Launch extra buses directly from depot if station count exceeds bus count
+        local final_stops = this.GetTownBusStopTiles(town_id);
+        local existing_cnt = this.CountCityBuses(town_id); if (final_stops.len() >= 2 && existing_cnt < final_stops.len() && GSEngine.IsValidEngine(best_bus)) {
+            local needed = final_stops.len() - existing_cnt;
+            if (this.HasVehicleSlot(GSVehicle.VT_ROAD, needed) && this.EnsureOperatingProfitFunds(min_cash, GSEngine.GetPrice(best_bus) * needed, true)) {
+                local depot = this.BuildDepotNear(final_stops[0]);
+                if (GSMap.IsValidTile(depot)) {
+                    for (local n = 0; n < needed; n++) {
+                        local nb = GSVehicle.BuildVehicle(depot, best_bus);
+                        if (GSVehicle.IsValidVehicle(nb)) {
+                            this.AssignUniqueRandomTownOrders(nb, town_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function GetMailCargoID() {
+        foreach (c_id, _ in GSCargoList()) {
+            if (GSCargo.HasCargoClass(c_id, GSCargo.CC_MAIL)) return c_id;
+        }
+        return -1;
+    }
+
+    last_mail_scan_tick = 0;
+
+    // Finds straight downtown road tiles with active Mail acceptance (>= 8/8) or Mail production (>= 1)
+    function FindDowntownMailSpot(town_id, mail_cargo) {
+        local center = GSTown.GetLocation(town_id);
+        local cx = GSMap.GetTileX(center);
+        local cy = GSMap.GetTileY(center);
+
+        for (local r = 1; r <= 16; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(t) || this.blocked_tiles.rawin(t) || !GSRoad.IsRoadTile(t) || GSTile.IsStationTile(t)) continue;
+                    if (this.CountConnectedRoadNeighbors(t) > 2 || !this.EnsureTileFlat(t)) continue;
+                    if (GSTile.GetClosestTown(t) != town_id) continue;
+
+                    local acc = GSTile.GetCargoAcceptance(t, mail_cargo, 1, 1, 3);
+                    local prod = GSTile.GetCargoProduction(t, mail_cargo, 1, 1, 3);
+                    if (acc < 8 && prod < 2) continue;
+
+                    local too_close = false;
+                    foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
+                        if (GSTile.GetDistanceManhattanToTile(t, GSStation.GetLocation(st_id)) < 4) {
+                            too_close = true;
+                            break;
+                        }
+                    }
+                    if (!too_close) return t;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Scans ALL 1,000+ pop cities every ~200 ticks so Mail bays and Mail Trucks launch early (1950s+)
+    function ActivateAllCityMailNetworks(min_cash) {
+        if ((GSController.GetTick() - this.last_mail_scan_tick) < 200) return;
+        this.last_mail_scan_tick = GSController.GetTick();
+
+        local towns = GSTownList();
+        towns.Valuate(GSTown.GetPopulation);
+        towns.Sort(GSList.SORT_BY_VALUE, false);
+
+        foreach (t_id, pop in towns) {
+            if (pop < 1000) break;
+            if (this.ExpandCityMailNetwork(t_id, min_cash)) return;
+        }
+    }
+
+    function FindBestMailTruck(mail_cargo) {
+        local best_e = -1;
+        local best_score = -999999999;
+        foreach (e_id, _ in GSEngineList(GSVehicle.VT_ROAD)) {
+            if (!GSEngine.IsBuildable(e_id)) continue;
+            if (GSEngine.GetRoadType(e_id) != GSRoad.ROADTYPE_ROAD) continue;
+            if (GSEngine.GetCargoType(e_id) != mail_cargo && !GSEngine.CanRefitCargo(e_id, mail_cargo)) continue;
+            // Prefer single-unit mail trucks (no "with" / articulated trailer) to avoid NoGo multi-part build bugs
+            local ename = GSEngine.GetName(e_id);
+            local is_artic = (ename != null && ename.find("with") != null);
+            local score = this.ScoreRoadEngineNetEfficiency(e_id) - (is_artic ? 50000 : 0);
+            if (score > best_score) { best_score = score; best_e = e_id; }
+        }
+        return best_e;
+    }
+
+    function ExpandCityMailNetwork(town_id, min_cash) {
+        if (!GSTown.IsValidTown(town_id) || GSTown.GetPopulation(town_id) < 1500) return false;
+        local now = GSController.GetTick();
+        if (this.mail_town_cooldown.rawin(town_id) && (now - this.mail_town_cooldown[town_id]) < 3000) return false;
+        this.mail_town_cooldown[town_id] <- now;
+
+        local mail_cargo = this.GetMailCargoID();
+        if (!GSCargo.IsValidCargo(mail_cargo)) return false;
+
+        local best_mail_truck = this.FindBestMailTruck(mail_cargo);
+        if (!GSEngine.IsValidEngine(best_mail_truck)) {
+            GSLog.Info("Diag: No buildable Mail-capable road vehicle unlocked yet.");
+            return false;
+        }
+
+        // Collect all existing truck stops inside this city (excluding industry freight stops)
+        local mail_stops = [];
+        foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
+            local st_tile = GSStation.GetLocation(st_id);
+            if (GSTile.GetClosestTown(st_tile) != town_id) continue;
+            // Skip industry loading bays (check if any non-mail cargo is waiting)
+            local is_freight = false;
+            foreach (cid, _ in GSCargoList()) {
+                if (cid != mail_cargo && !GSCargo.HasCargoClass(cid, GSCargo.CC_PASSENGERS) && GSStation.GetCargoWaiting(st_id, cid) > 0) {
+                    is_freight = true;
+                    break;
+                }
+            }
+            if (!is_freight) mail_stops.append(st_tile);
+        }
+
+        local target_mail_stops = 2 + (GSTown.GetPopulation(town_id) / 8000);
+        if (target_mail_stops > 5) target_mail_stops = 5;
+
+        // Build missing downtown Mail stops using available cash (no £500k reserve loan required for cheap stops)
+        if (mail_stops.len() < target_mail_stops) {
+            if (GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) >= 8000 || this.EnsureOperatingProfitFunds(min_cash, 6000, true)) {
+                GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+                while (mail_stops.len() < target_mail_stops) {
+                    local spot = this.FindDowntownMailSpot(town_id, mail_cargo);
+                    if (!GSMap.IsValidTile(spot)) break;
+                    local front = this.GetAdjacentRoadTile(spot);
+                    if (!GSMap.IsValidTile(front)) { this.blocked_tiles[spot] <- true; continue; }
+
+                    if (GSRoad.BuildDriveThroughRoadStation(spot, front, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) {
+                        this.MarkStationProtected(spot);
+                        mail_stops.append(spot);
+                    } else {
+                        this.blocked_tiles[spot] <- true;
+                    }
+                }
+            }
+        }
+
+        if (mail_stops.len() < 2) return false;
+
+        // Count existing Mail Trucks by their assigned Orders or "Mail: <City>" group (never by moving GPS position!)
+        local target_mgroup = "Mail: " + GSTown.GetName(town_id);
+        if (target_mgroup.len() > 30) target_mgroup = target_mgroup.slice(0, 30);
+
+        local existing_mail_vehs = 0;
+        foreach (v_id, _ in GSVehicleList()) {
+            if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD) continue;
+            if (this.GetPrimaryCargo(v_id) != mail_cargo) continue;
+
+            local gid = GSVehicle.GetGroupID(v_id);
+            local in_mgroup = (gid != GSGroup.GROUP_DEFAULT && GSGroup.IsValidGroup(gid) && GSGroup.GetName(gid) == target_mgroup);
+            local has_town_order = (GSOrder.GetOrderCount(v_id) > 0 && GSOrder.IsGotoStationOrder(v_id, 0) && GSTile.GetClosestTown(GSOrder.GetOrderDestination(v_id, 0)) == town_id);
+
+            if (in_mgroup || has_town_order) existing_mail_vehs++;
+        }
+
+        local desired_trucks = (mail_stops.len() > 3) ? 3 : mail_stops.len();
+        if (existing_mail_vehs >= desired_trucks) return false;
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 1)) return false;
+
+        local to_buy = desired_trucks - existing_mail_vehs;
+        local truck_price = GSEngine.GetPrice(best_mail_truck);
+        local total_cost = (truck_price * to_buy) + 4000;
+
+        // Fund Mail Trucks directly from working cash (>= total_cost + 5k) OR via ROI loan
+        if (GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) < (total_cost + 3000) && GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) > -500000) {
+            if (!this.EnsureOperatingProfitFunds(min_cash, total_cost, true)) {
+                to_buy = 2;
+                total_cost = (truck_price * 2) + 4000;
+                if (GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) < (total_cost + 5000) && !this.EnsureOperatingProfitFunds(min_cash, total_cost, true)) {
+                    return false;
+                }
+            }
+        }
+
+        // 1. Reuse any existing road depot in this city connected to the mail stops (no downtown demolition needed)
+        local depot = -1;
+        foreach (d_tile, _ in GSDepotList(GSVehicle.VT_ROAD)) {
+            local d_front = GSRoad.GetRoadDepotFrontTile(d_tile);
+            if (GSMap.IsValidTile(d_front) && (GSTile.GetClosestTown(d_tile) == town_id || GSTile.GetDistanceManhattanToTile(d_tile, mail_stops[0]) <= 28)) {
+                if (this.IsRoadNetworkConnected(d_front, mail_stops[0])) {
+                    depot = d_tile;
+                    break;
+                }
+            }
+        }
+        // 2. Otherwise build a new depot near any of the mail stops
+        if (!GSMap.IsValidTile(depot)) {
+            for (local s_idx = 0; s_idx < mail_stops.len(); s_idx++) {
+                depot = this.BuildDepotNear(mail_stops[s_idx]);
+                if (GSMap.IsValidTile(depot)) break;
+            }
+        }
+        if (!GSMap.IsValidTile(depot)) {
+            GSLog.Info("Diag: Mail skipped in " + GSTown.GetName(town_id) + " (no connected road depot found).");
+            return false;
+        }
+
+        local bought = 0;
+        for (local k = 0; k < to_buy; k++) {
+            local mt = GSVehicle.BuildVehicleWithRefit(depot, best_mail_truck, mail_cargo);
+            if (!GSVehicle.IsValidVehicle(mt)) {
+                GSLog.Info("Diag: Mail BuildVehicleWithRefit failed (" + GSError.GetLastErrorString() + ") in " + GSTown.GetName(town_id));
+                this.mail_town_cooldown[town_id] <- GSController.GetTick() + 12000;
+                break;
+            }
+            foreach (m_tile in mail_stops) {
+                if (this.IsRoadNetworkConnected(depot, m_tile)) {
+                    GSOrder.AppendOrder(mt, m_tile, GSOrder.OF_NONE);
+                }
+            }
+            if (GSOrder.GetOrderCount(mt) >= 2) {
+                this.EnsureVehicleRunning(mt);
+                bought++;
+            } else {
+                this.selling_vehicles[mt] <- true;
+                GSVehicle.SellVehicle(mt);
+                this.mail_town_cooldown[town_id] <- GSController.GetTick() + 12000;
+                break;
+            }
+        }
+        if (bought > 0) {
+            this.OrganizeVehiclesIntoGroups();
+        }
+
+        if (bought > 0) {
+            GSLog.Info("Bought " + bought + " Mail Truck(s) in " + GSTown.GetName(town_id) + " across " + mail_stops.len() + " mail stops!");
+            return true;
+        }
+        return false;
+    }
+
+    function GrowFocusTownAndCompete(min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) {
+            this.TryRecycleLowestProfitVehicle(GSVehicle.VT_ROAD);
+            if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) return;
+        }
+        local pass_cargo = this.GetPassengerCargoID();
+        local best_bus = this.FindBestRoadVehicleForCargo(pass_cargo);
+        if (!GSEngine.IsValidEngine(best_bus)) {
+            GSLog.Info("Diag: No buildable bus available yet.");
+            return;
+        }
+
+        local cur_cap = (this.focus_town != -1 && GSTown.IsValidTown(this.focus_town)) ? this.GetTownStationCap(this.focus_town) : 4;
+        if (this.focus_town != -1 && (!GSTown.IsValidTown(this.focus_town) || this.CountOurStationsInTown(this.focus_town) >= cur_cap)) {
+            this.focus_town = -1;
+        }
+
+        if (this.focus_town == -1) {
+            local towns = GSTownList();
+            towns.Valuate(GSTown.GetPopulation);
+            towns.Sort(GSList.SORT_BY_VALUE, false);
+            foreach (t_id, pop in towns) {
+                local st_cap = this.GetTownStationCap(t_id);
+                if (pop >= 100 && this.CountOurStationsInTown(t_id) < st_cap && (!this.town_cooldown.rawin(t_id) || (GSController.GetTick() - this.town_cooldown[t_id]) > 12000)) {
+                    this.focus_town = t_id;
+                    GSLog.Info("Doubling down on city: " + GSTown.GetName(t_id) + " (Pop: " + pop + " | 5k-Scaled Station Cap: " + st_cap + ")");
+                    break;
+                }
+            }
+        }
+        if (this.focus_town == -1) return;
+        this.ExpandCityMailNetwork(this.focus_town, min_cash);
+
+        local pop_tier = GSTown.GetPopulation(this.focus_town) / 5000;
+        if (!this.rebuilt_pop_tier.rawin(this.focus_town) || this.rebuilt_pop_tier[this.focus_town] < pop_tier) {
+            this.rebuilt_pop_tier[this.focus_town] <- pop_tier;
+            this.DoubleDownCityNetwork(this.focus_town, min_cash);
+            return;
+        }
+
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        local stop_a = this.FindCompetitiveOrCentralRoadSpot(this.focus_town, -1);
+        local stop_b = this.FindCompetitiveOrCentralRoadSpot(this.focus_town, stop_a);
+        if (!GSMap.IsValidTile(stop_a) || !GSMap.IsValidTile(stop_b)) {
+            this.town_cooldown[this.focus_town] <- GSController.GetTick();
+            GSLog.Info("Diag: No flat road tiles in " + GSTown.GetName(this.focus_town) + "; trying next town.");
+            this.focus_town = -1;
+            return;
+        }
+
+        local capex = (GSEngine.GetPrice(best_bus) * 2) + 12000;
+        if (!this.EnsureOperatingProfitFunds(min_cash, capex, true)) {
+            GSLog.Info("Diag: Insufficient funds/loan limit for bus route in " + GSTown.GetName(this.focus_town));
+            return;
+        }
+
+        if (!this.BuildSimpleRoad(stop_a, stop_b)) {
+            this.blocked_tiles[stop_b] <- true;
+            this.town_cooldown[this.focus_town] <- GSController.GetTick();
+            GSLog.Info("Diag: Could not connect bus stops in " + GSTown.GetName(this.focus_town) + "; rotating town.");
+            this.focus_town = -1;
+            return;
+        }
+
+        local front_a = this.GetAdjacentRoadTile(stop_a);
+        local front_b = this.GetAdjacentRoadTile(stop_b);
+        if (!GSMap.IsValidTile(front_a) || !GSMap.IsValidTile(front_b)) return;
+
+        if (!GSRoad.BuildDriveThroughRoadStation(stop_a, front_a, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) {
+            this.blocked_tiles[stop_a] <- true;
+            this.town_cooldown[this.focus_town] <- GSController.GetTick();
+            GSLog.Info("Diag: Blocked tile in " + GSTown.GetName(this.focus_town) + "; rotating to next town.");
+            this.focus_town = -1;
+            return;
+        }
+        this.MarkStationProtected(stop_a);
+
+        if (!GSRoad.BuildDriveThroughRoadStation(stop_b, front_b, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) {
+            GSRoad.RemoveRoadStation(stop_a);
+            return;
+        }
+        this.MarkStationProtected(stop_b);
+
+        local depot_tile = this.BuildDepotNear(stop_a);
+        if (!GSMap.IsValidTile(depot_tile)) return;
+
+        local b1 = GSVehicle.BuildVehicle(depot_tile, best_bus);
+        if (!GSVehicle.IsValidVehicle(b1)) { GSLog.Info("Diag: BuildVehicle failed (" + GSError.GetLastErrorString() + ") for engine " + GSEngine.GetName(best_bus)); } else {
+            GSOrder.AppendOrder(b1, stop_a, GSOrder.OF_NONE);
+            GSOrder.AppendOrder(b1, stop_b, GSOrder.OF_NONE);
+            GSVehicle.StartStopVehicle(b1);
+            local b2 = GSVehicle.CloneVehicle(depot_tile, b1, true);
+            if (GSVehicle.IsValidVehicle(b2)) GSVehicle.StartStopVehicle(b2);
+            this.SendROIAdvisoryNews("Growing " + GSTown.GetName(this.focus_town) + " toward 1,000,000 pop.", pass_cargo, stop_a);
+        }
+        this.BuildInterCityExpressBusLine(this.focus_town, min_cash, max_payback);
+    }
+
+    // Connects focus_town to a neighboring city 30-75 tiles away for high-fare inter-city passenger turnover
+    function BuildInterCityExpressBusLine(town_a, min_cash, max_payback) {
+        if (!GSTown.IsValidTown(town_a) || !this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) return;
+        local pass_cargo = this.GetPassengerCargoID();
+        local best_bus = this.FindBestRoadVehicleForCargo(pass_cargo);
+        if (!GSEngine.IsValidEngine(best_bus)) return;
+
+        local stops_a = this.GetTownBusStopTiles(town_a);
+        if (stops_a.len() == 0) return;
+        local tile_a = stops_a[0];
+
+        local towns = GSTownList();
+        towns.Valuate(GSTown.GetPopulation);
+        towns.Sort(GSList.SORT_BY_VALUE, false);
+
+        foreach (town_b, pop_b in towns) {
+            if (town_b == town_a || pop_b < 800) continue;
+            local stops_b = this.GetTownBusStopTiles(town_b);
+            if (stops_b.len() == 0) continue;
+
+            local tile_b = stops_b[0];
+            local dist = GSTile.GetDistanceManhattanToTile(tile_a, tile_b);
+            if (dist < 30 || dist > 75) continue;
+
+            // Check if we already run an express bus between town_a and town_b
+            local already_linked = false;
+            foreach (v_id, _ in GSVehicleList()) {
+                if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD || GSOrder.GetOrderCount(v_id) != 2) continue;
+                local d0 = GSOrder.GetOrderDestination(v_id, 0);
+                local d1 = GSOrder.GetOrderDestination(v_id, 1);
+                if ((GSTile.GetClosestTown(d0) == town_a && GSTile.GetClosestTown(d1) == town_b) ||
+                    (GSTile.GetClosestTown(d0) == town_b && GSTile.GetClosestTown(d1) == town_a)) {
+                    already_linked = true;
+                    break;
+                }
+            }
+            if (already_linked) continue;
+
+            local total_capex = (dist * 500) + (GSEngine.GetPrice(best_bus) * 2) + 8000;
+            local speed = GSEngine.GetMaxSpeed(best_bus);
+            local cap = GSEngine.GetCapacity(best_bus);
+            local transit_days = (dist * 24) / (speed > 0 ? speed : 45);
+            if (transit_days < 5) transit_days = 5;
+
+            local raw_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * cap * 0.85) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_bus)) * 2;
+            local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_ROAD, dist, total_capex);
+            if (annual_net <= 0 || (total_capex / annual_net) > max_payback) continue;
+
+            if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+            if (!this.BuildSimpleRoad(tile_a, tile_b)) continue;
+
+            local depot = this.BuildDepotNear(tile_a);
+            if (!GSMap.IsValidTile(depot)) continue;
+
+            local eb1 = GSVehicle.BuildVehicle(depot, best_bus);
+            if (GSVehicle.IsValidVehicle(eb1)) {
+                GSOrder.AppendOrder(eb1, tile_a, GSOrder.OF_NONE);
+                GSOrder.AppendOrder(eb1, tile_b, GSOrder.OF_NONE);
+                this.EnsureVehicleRunning(eb1);
+                local eb2 = GSVehicle.CloneVehicle(depot, eb1, true);
+                if (GSVehicle.IsValidVehicle(eb2)) this.EnsureVehicleRunning(eb2);
+                GSLog.Info("Launched Inter-City Express Bus: " + GSTown.GetName(town_a) + " <-> " + GSTown.GetName(town_b) + " (" + dist + " tiles)");
+                return;
+            }
+        }
+    }
+
+    // Counts connected road neighbors so we never try to place a drive-through stop on a 3/4-way intersection
+    function CountConnectedRoadNeighbors(tile) {
+        local count = 0;
+        local x = GSMap.GetTileX(tile);
+        local y = GSMap.GetTileY(tile);
+        foreach (off in [[1,0], [-1,0], [0,1], [0,-1]]) {
+            local adj = GSMap.GetTileIndex(x + off[0], y + off[1]);
+            if (GSMap.IsValidTile(adj) && GSRoad.AreRoadTilesConnected(tile, adj)) count++;
+        }
+        return count;
+    }
+
+    // Checks minimum Manhattan distance from candidate tile to ALL our existing stations + exclude_tile
+    // Ensures new stops sit 5-7 tiles from existing stops so 3-tile catchment squares chain edge-to-edge with zero gaps
+    function IsWellSpacedFromOurStations(tile, exclude_tile, min_gap, require_chain) {
+        if (exclude_tile != -1 && GSTile.GetDistanceManhattanToTile(tile, exclude_tile) < min_gap) {
+            return false;
+        }
+        local nearest_dist = 9999;
+        foreach (st_id, _ in GSStationList(GSStation.STATION_ANY)) {
+            local d = GSTile.GetDistanceManhattanToTile(tile, GSStation.GetLocation(st_id));
+            if (d < min_gap) return false;
+            if (d < nearest_dist) nearest_dist = d;
+        }
+        if (exclude_tile != -1) {
+            local d_ex = GSTile.GetDistanceManhattanToTile(tile, exclude_tile);
+            if (d_ex < nearest_dist) nearest_dist = d_ex;
+        }
+        // If town already has stops, chain new stop within 5-8 tiles of an existing stop so coverage touches seamlessly
+        if (require_chain && nearest_dist < 9999 && nearest_dist > 8) {
+            return false;
+        }
+        return true;
+    }
+
+    function FindCompetitiveOrCentralRoadSpot(town_id, exclude_tile) {
+        local center = GSTown.GetLocation(town_id);
+        local cx = GSMap.GetTileX(center);
+        local cy = GSMap.GetTileY(center);
+        local pop = GSTown.GetPopulation(town_id);
+        local max_radius = 12 + ((pop / 5000) * 4);
+        if (max_radius > 48) max_radius = 48;
+        local min_gap = 5;
+        local pass_cargo = this.GetPassengerCargoID();
+        local existing_in_town = this.CountOurStationsInTown(town_id);
+
+        // 1. Out-compete rival stations while respecting min_gap
+        for (local r = 1; r <= max_radius; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (GSMap.IsValidTile(t) && GSTile.IsStationTile(t) && GSTile.GetOwner(t) != GSCompany.COMPANY_FIRST) {
+                        local adj = this.GetAdjacentRoadTile(t);
+                        if (GSMap.IsValidTile(adj) && !this.blocked_tiles.rawin(adj) && !GSTile.IsStationTile(adj) && this.CountConnectedRoadNeighbors(adj) <= 2 && this.EnsureTileFlat(adj)) {
+                            if (this.IsWellSpacedFromOurStations(adj, exclude_tile, min_gap, false)) return adj;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Chain stops edge-to-edge (5-8 tiles apart) across inhabited city blocks so every inch is covered
+        for (local pass = 0; pass < 2; pass++) {
+            local require_chain = (pass == 0 && (existing_in_town > 0 || exclude_tile != -1));
+            for (local r = 1; r <= max_radius; r++) {
+                for (local dx = -r; dx <= r; dx++) {
+                    for (local dy = -r; dy <= r; dy++) {
+                        local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                        if (!GSMap.IsValidTile(t) || this.blocked_tiles.rawin(t) || !GSRoad.IsRoadTile(t) || GSTile.IsStationTile(t)) continue;
+                        if (this.CountConnectedRoadNeighbors(t) > 2 || !this.EnsureTileFlat(t)) continue;
+                        if (GSCargo.IsValidCargo(pass_cargo) && GSTile.GetCargoProduction(t, pass_cargo, 1, 1, 3) < 4) continue;
+
+                        if (this.IsWellSpacedFromOurStations(t, exclude_tile, min_gap, require_chain)) {
+                            return t;
+                        }
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    function CleanInvalidOrders(v_id) {
+        for (local i = GSOrder.GetOrderCount(v_id) - 1; i >= 0; i--) {
+            if (GSOrder.IsVoidOrder(v_id, i) || (GSOrder.IsGotoStationOrder(v_id, i) && !GSStation.IsValidStation(GSStation.GetStationID(GSOrder.GetOrderDestination(v_id, i))))) {
+                GSOrder.RemoveOrder(v_id, i);
+            }
+        }
+
+        // Repair any road vehicle left with only 1 repeating station order
+        if (GSOrder.GetOrderCount(v_id) == 1 && GSVehicle.GetVehicleType(v_id) == GSVehicle.VT_ROAD) {
+            if (GSOrder.IsGotoStationOrder(v_id, 0)) {
+                local tile_a = GSOrder.GetOrderDestination(v_id, 0);
+                local st_a = GSStation.GetStationID(tile_a);
+                local is_pass = GSCargo.HasCargoClass(this.GetPrimaryCargo(v_id), GSCargo.CC_PASSENGERS);
+                local st_type = is_pass ? GSStation.STATION_BUS_STOP : GSStation.STATION_TRUCK_STOP;
+
+                local candidates = [];
+                foreach (st_b, _ in GSStationList(st_type)) {
+                    if (st_b == st_a) continue;
+                    local tile_b = GSStation.GetLocation(st_b);
+                    local d = GSTile.GetDistanceManhattanToTile(tile_a, tile_b);
+                    if (d >= 4 && d <= 85 && this.IsRoadNetworkConnected(tile_a, tile_b)) {
+                        candidates.append(tile_b);
+                    }
+                }
+
+                if (candidates.len() > 0) {
+                    for (local k = candidates.len() - 1; k > 0; k--) {
+                        local r = GSBase.RandRange(k + 1);
+                        local tmp = candidates[k];
+                        candidates[k] = candidates[r];
+                        candidates[r] = tmp;
+                    }
+                    local added = 0;
+                    for (local idx = 0; idx < candidates.len() && added < 7; idx++) {
+                        if (candidates[idx] != tile_a) {
+                            GSOrder.AppendOrder(v_id, candidates[idx], GSOrder.OF_NONE);
+                            added++;
+                        }
+                    }
+                    GSLog.Info("Reassigned " + added + " unique random stops to vehicle ID " + v_id);
+                } else if (GSVehicle.GetState(v_id) != GSVehicle.VS_IN_DEPOT) {
+                    GSVehicle.SendVehicleToDepot(v_id);
+                } else {
+                    GSVehicle.SellVehicle(v_id);
+                }
+            }
+        }
+    }
+
+    route_groups = {};
+
+    // Organizes vehicles into ONE unified group per city ("Bus: City", "Mail: City") & deletes empty duplicate groups
+    function OrganizeVehiclesIntoGroups() {
+        local vehicles = GSVehicleList();
+        foreach (v_id, _ in vehicles) {
+            local v_type = GSVehicle.GetVehicleType(v_id);
+            local g_name = this.BuildRouteGroupName(v_id, v_type);
+            local target_group = GSGroup.GROUP_INVALID;
+
+            if (this.route_groups.rawin(g_name) && GSGroup.IsValidGroup(this.route_groups[g_name])) {
+                target_group = this.route_groups[g_name];
+            } else {
+                // Check if any existing GSGroup already has this exact name
+                foreach (gid, _ in GSGroupList()) {
+                    if (GSGroup.GetVehicleType(gid) == v_type && GSGroup.GetName(gid) == g_name) {
+                        target_group = gid;
+                        this.route_groups[g_name] <- gid;
+                        break;
+                    }
+                }
+                if (!GSGroup.IsValidGroup(target_group)) {
+                    target_group = GSGroup.CreateGroup(v_type, GSGroup.GROUP_INVALID);
+                    if (GSGroup.IsValidGroup(target_group)) {
+                        GSGroup.SetName(target_group, g_name);
+                        this.route_groups[g_name] <- target_group;
+                    }
+                }
+            }
+
+            if (GSGroup.IsValidGroup(target_group) && GSVehicle.GetGroupID(v_id) != target_group) {
+                GSGroup.MoveVehicle(target_group, v_id);
+            }
+        }
+
+        // Delete empty leftover groups from old per-route naming
+        foreach (gid, _ in GSGroupList()) {
+            local has_any = false;
+            foreach (v_id, _ in vehicles) {
+                if (GSVehicle.GetGroupID(v_id) == gid) { has_any = true; break; }
+            }
+            if (!has_any) GSGroup.DeleteGroup(gid);
+        }
+    }
+
+    function UnusedOldOrganizeStub() {
+        foreach (v_id, _ in GSVehicleList()) {
+            if (false) continue;
+
+            local v_type = GSVehicle.GetVehicleType(v_id);
+            local shared = GSVehicleList_SharedOrders(v_id);
+
+            // 1. Check if a sibling in the same shared-order set already belongs to a group
+            local target_group = GSGroup.GROUP_INVALID;
+            foreach (s_id, _ in shared) {
+                local g = GSVehicle.GetGroupID(s_id);
+                if (g != GSGroup.GROUP_DEFAULT && GSGroup.IsValidGroup(g)) {
+                    target_group = g;
+                    break;
+                }
+            }
+
+            // 2. Otherwise build a descriptive route name and create a new GSGroup
+            if (!GSGroup.IsValidGroup(target_group)) {
+                local g_name = this.BuildRouteGroupName(v_id, v_type);
+                if (this.route_groups.rawin(g_name) && GSGroup.IsValidGroup(this.route_groups[g_name])) {
+                    target_group = this.route_groups[g_name];
+                } else {
+                    target_group = GSGroup.CreateGroup(v_type, GSGroup.GROUP_INVALID);
+                    if (GSGroup.IsValidGroup(target_group)) {
+                        GSGroup.SetName(target_group, g_name);
+                        this.route_groups[g_name] <- target_group;
+                    }
+                }
+            }
+
+            // 3. Move all vehicles sharing these orders into the group
+            if (GSGroup.IsValidGroup(target_group)) {
+                foreach (s_id, _ in shared) {
+                    if (GSVehicle.GetGroupID(s_id) == GSGroup.GROUP_DEFAULT) {
+                        GSGroup.MoveVehicle(target_group, s_id);
+                    }
+                }
+            }
+        }
+    }
+
+    function EnsureVehicleRunning(v_id) {
+        if (!GSVehicle.IsValidVehicle(v_id)) return;
+        local st = GSVehicle.GetState(v_id);
+        if (st == GSVehicle.VS_STOPPED || st == GSVehicle.VS_IN_DEPOT) {
+            GSVehicle.StartStopVehicle(v_id);
+        }
+    }
+
+    function BuildRouteGroupName(v_id, v_type) {
+        local prefix = "Veh";
+        if (v_type == GSVehicle.VT_ROAD) prefix = "Road";
+        else if (v_type == GSVehicle.VT_RAIL) prefix = "Train";
+        else if (v_type == GSVehicle.VT_AIR) prefix = "Air";
+        else if (v_type == GSVehicle.VT_WATER) prefix = "Ship";
+
+        local cargo = this.GetPrimaryCargo(v_id);
+        local c_label = GSCargo.IsValidCargo(cargo) ? GSCargo.GetCargoLabel(cargo) : "GEN";
+
+        local st_names = [];
+        local count = GSOrder.GetOrderCount(v_id);
+        for (local i = 0; i < count; i++) {
+            if (GSOrder.IsGotoStationOrder(v_id, i)) {
+                local st_id = GSStation.GetStationID(GSOrder.GetOrderDestination(v_id, i));
+                if (GSStation.IsValidStation(st_id)) {
+                    local s_name = GSStation.GetName(st_id);
+                    if (st_names.len() == 0 || st_names[st_names.len() - 1] != s_name) {
+                        st_names.append(s_name);
+                    }
+                }
+            }
+        }
+
+        local route_str = "Unassigned";
+        if (st_names.len() >= 2) {
+            route_str = st_names[0] + " - " + st_names[st_names.len() - 1];
+        } else if (st_names.len() == 1) {
+            route_str = st_names[0];
+        }
+
+        local full_name = prefix + " [" + c_label + "]: " + route_str;
+        if (v_type == GSVehicle.VT_ROAD && GSOrder.GetOrderCount(v_id) > 0 && GSOrder.IsGotoStationOrder(v_id, 0)) {
+            local tid = GSTile.GetClosestTown(GSOrder.GetOrderDestination(v_id, 0));
+            if (GSTown.IsValidTown(tid)) {
+                local is_pass = GSCargo.HasCargoClass(cargo, GSCargo.CC_PASSENGERS);
+                local is_mail = GSCargo.HasCargoClass(cargo, GSCargo.CC_MAIL);
+                if (is_pass) full_name = "Bus: " + GSTown.GetName(tid);
+                else if (is_mail) full_name = "Mail: " + GSTown.GetName(tid);
+            }
+        }
+        if (full_name.len() > 30) full_name = full_name.slice(0, 30);
+        return full_name;
+    }
+
+    last_rating_boost_tick = 0;
+    advertised_towns = {};
+
+    // Dispatches fast 2-stop relief buses to overcrowded stops (>120 waiting or <68% rating) & runs Local Authority ads
+    function CountCityBuses(town_id) {
+        if (!GSTown.IsValidTown(town_id)) return 0;
+        local pass_cid = this.GetPassengerCargoID();
+        local target_gname = "Bus: " + GSTown.GetName(town_id);
+        if (target_gname.len() > 30) target_gname = target_gname.slice(0, 30);
+
+        local cnt = 0;
+        foreach (v_id, _ in GSVehicleList()) {
+            if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD) continue;
+            if (GSVehicle.GetCapacity(v_id, pass_cid) <= 0) continue;
+
+            local gid = GSVehicle.GetGroupID(v_id);
+            local in_group = (gid != GSGroup.GROUP_DEFAULT && GSGroup.IsValidGroup(gid) && GSGroup.GetName(gid) == target_gname);
+            if (in_group || GSTile.GetClosestTown(GSVehicle.GetLocation(v_id)) == town_id) {
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    function BoostHotStationsAndRatings(min_cash) {
+        if ((GSController.GetTick() - this.last_rating_boost_tick) < 600) return;
+        this.last_rating_boost_tick = GSController.GetTick();
+
+        local pass_cargo = this.GetPassengerCargoID();
+        if (!GSCargo.IsValidCargo(pass_cargo)) return;
+
+        local cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+
+        foreach (st_id, _ in GSStationList(GSStation.STATION_BUS_STOP)) {
+            local waiting = GSStation.GetCargoWaiting(st_id, pass_cargo);
+            local rating = GSStation.GetCargoRating(st_id, pass_cargo);
+            local st_tile = GSStation.GetLocation(st_id);
+            local town_id = GSTile.GetClosestTown(st_tile);
+
+            local now = GSController.GetTick();
+
+            // 1. Build permanent Statue of Company Owner (+10% rating boost forever) when surplus cash is available
+            if (GSTown.IsValidTown(town_id) && cash > (min_cash + 150000)) {
+                if (GSTown.IsActionAvailable(town_id, GSTown.TOWN_ACTION_BUILD_STATUE)) {
+                    if (GSTown.PerformTownAction(town_id, GSTown.TOWN_ACTION_BUILD_STATUE)) {
+                        cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+                        GSLog.Info("Built Statue of Company Owner in " + GSTown.GetName(town_id) + " (+10% permanent rating boost)!");
+                    }
+                }
+            }
+
+            // 2. Run Large Advertising Campaign at most once per in-game year (27,000 ticks) per city
+            local ad_ready = (!this.advertised_towns.rawin(town_id) || (now - this.advertised_towns[town_id]) >= 27000);
+            if (GSTown.IsValidTown(town_id) && rating < 72 && ad_ready) {
+                if (cash > (min_cash + 60000) && GSTown.IsActionAvailable(town_id, GSTown.TOWN_ACTION_ADVERTISE_LARGE)) {
+                    if (GSTown.PerformTownAction(town_id, GSTown.TOWN_ACTION_ADVERTISE_LARGE)) {
+                        this.advertised_towns[town_id] <- now;
+                        cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+                        GSLog.Info("Ran Large Advertising Campaign in " + GSTown.GetName(town_id) + " (1-yr cooldown active).");
+                    }
+                }
+            }
+
+            // If a stop has 120+ passengers piled up (like Trarfinghill West) or <65% rating, spawn a fast 2-stop relief bus
+            if ((waiting >= 250) && this.HasVehicleSlot(GSVehicle.VT_ROAD, 1) && this.CountCityBuses(town_id) < (this.GetTownBusStopTiles(town_id).len() + 1)) {
+                local best_bus = this.FindBestRoadVehicleForCargo(pass_cargo);
+                if (!GSEngine.IsValidEngine(best_bus)) continue;
+
+                // Find a second connected stop at least 6 tiles away in the same city for a fast shuttle
+                local partner_tile = -1;
+                foreach (other_st, _ in GSStationList(GSStation.STATION_BUS_STOP)) {
+                    if (other_st == st_id) continue;
+                    local ot = GSStation.GetLocation(other_st);
+                    if (GSTile.GetClosestTown(ot) == town_id && GSTile.GetDistanceManhattanToTile(st_tile, ot) >= 6) {
+                        if (this.IsRoadNetworkConnected(st_tile, ot)) {
+                            partner_tile = ot;
+                            break;
+                        }
+                    }
+                }
+
+                if (GSMap.IsValidTile(partner_tile) && this.EnsureOperatingProfitFunds(min_cash, GSEngine.GetPrice(best_bus), true)) {
+                    local depot = this.BuildDepotNear(st_tile);
+                    if (GSMap.IsValidTile(depot)) {
+                        local rb = GSVehicle.BuildVehicle(depot, best_bus);
+                        if (GSVehicle.IsValidVehicle(rb)) {
+                            GSOrder.AppendOrder(rb, st_tile, GSOrder.OF_NONE);
+                            GSOrder.AppendOrder(rb, partner_tile, GSOrder.OF_NONE);
+                            this.EnsureVehicleRunning(rb);
+                            GSLog.Info("Dispatched express relief bus to clear " + waiting + " waiting passengers at " + GSStation.GetName(st_id) + " (Rating: " + rating + "%)");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Actively dispatches vehicles to depots when reliability drops or service is overdue (when breakdowns are enabled)
+    function MaintainFleetReliability(min_cash) {
+        local breakdowns_on = !GSGameSettings.IsValid("difficulty.vehicle_breakdowns") || (GSGameSettings.GetValue("difficulty.vehicle_breakdowns") > 0);
+        if (!breakdowns_on) return;
+
+        local now = GSController.GetTick();
+        foreach (v_id, _ in GSVehicleList()) {
+            if (this.selling_vehicles.rawin(v_id) || this.held_vehicles.rawin(v_id)) continue;
+            if (GSVehicle.GetState(v_id) != GSVehicle.VS_RUNNING) continue;
+
+            local rel = GSVehicle.GetReliability(v_id);
+            if (!this.service_cooldown.rawin(v_id)) {
+                this.service_cooldown[v_id] <- now;
+            }
+
+            local ticks_since = now - this.service_cooldown[v_id];
+            // Shorter 45-day (~3,300 tick) cooldown when reliability is critically low (< 60%), otherwise 150 days (~11,000 ticks)
+            local cd_ticks = (rel < 60) ? 3300 : 11000;
+            if (ticks_since < cd_ticks) continue;
+
+            if (rel < 68 || ticks_since >= 11000) {
+                local v_type = GSVehicle.GetVehicleType(v_id);
+                local v_tile = GSVehicle.GetLocation(v_id);
+                local depot = this.FindClosestDepot(v_tile, v_type);
+
+                // If reliability dropped below 55% (decayed max reliability), register a newer model upgrade too
+                if (rel < 55) {
+                    this.TriggerSmartUpgrade(v_id, v_type, GSController.GetSetting("upgrade_mode"));
+                }
+
+                // For road vehicles on routes lacking a nearby depot, build one right off their road first
+                if (v_type == GSVehicle.VT_ROAD && (!GSMap.IsValidTile(depot) || GSTile.GetDistanceManhattanToTile(v_tile, depot) > 20)) {
+                    if (GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) >= 8000) {
+                        local built_depot = this.BuildDepotNear(v_tile);
+                        if (GSMap.IsValidTile(built_depot)) depot = built_depot;
+                    }
+                }
+
+                if (GSMap.IsValidTile(depot)) {
+                    if (GSVehicle.SendVehicleToDepotForServicing(v_id)) {
+                        this.service_cooldown[v_id] <- now;
+                    }
+                }
+            }
+        }
+    }
+
+    function ManageFleet(min_cash, cargo_req, target_rat, max_route, upg_mode) {
+        this.MaintainFleetReliability(min_cash);
+        this.BoostHotStationsAndRatings(min_cash);
+        this.OrganizeVehiclesIntoGroups();
+        local checked_shared = {};
+        foreach (v_id, _ in GSVehicleList()) {
+            this.CleanInvalidOrders(v_id);
+            local v_type = GSVehicle.GetVehicleType(v_id);
+            local age_years = GSVehicle.GetAge(v_id) / 365;
+            local max_age_years = GSVehicle.GetMaxAge(v_id) / 365;
+
+            local is_urban_road = (v_type == GSVehicle.VT_ROAD && (GSCargo.HasCargoClass(this.GetPrimaryCargo(v_id), GSCargo.CC_PASSENGERS) || GSCargo.HasCargoClass(this.GetPrimaryCargo(v_id), GSCargo.CC_MAIL)));
+            if (!is_urban_road && age_years >= 3 && GSVehicle.GetProfitLastYear(v_id) < -1500 && GSVehicle.GetProfitThisYear(v_id) < 0 && !this.HasTransferOrder(v_id)) {
+                this.selling_vehicles[v_id] <- true;
+                if (GSVehicle.GetState(v_id) != GSVehicle.VS_IN_DEPOT) {
+                    GSVehicle.SendVehicleToDepot(v_id);
+                } else {
+                    delete this.selling_vehicles[v_id];
+                    GSVehicle.SellVehicle(v_id);
+                    continue;
+                }
+            }
+
+            local cap_info = this.GetVehicleCapInfo(v_type);
+            local effective_upg = (cap_info.current >= cap_info.usable_max) ? 1 : upg_mode;
+            // Upgrade Road, Rail, and Ship fleets whenever a more cost-efficient model unlocks (keep age/cap gate for Aircraft)
+            if (v_type == GSVehicle.VT_ROAD || v_type == GSVehicle.VT_RAIL || v_type == GSVehicle.VT_WATER || age_years >= (max_age_years - 2) || cap_info.current >= cap_info.usable_max) {
+                this.TriggerSmartUpgrade(v_id, v_type, effective_upg);
+            }
+
+            if (!checked_shared.rawin(v_id)) {
+                local shared = GSVehicleList_SharedOrders(v_id);
+                foreach (s_id, _ in shared) checked_shared[s_id] <- true;
+                local home_tid = GSTile.GetClosestTown(GSVehicle.GetLocation(v_id));
+                local is_city_bus = (v_type == GSVehicle.VT_ROAD && GSCargo.HasCargoClass(this.GetPrimaryCargo(v_id), GSCargo.CC_PASSENGERS) && !this.HasTransferOrder(v_id));
+                // Never clone intra-city buses via ManageFleet; DoubleDownCityNetwork & BoostHotStations manage city bus counts directly
+                if (is_city_bus) continue;
+                if (!this.IsAutoBuyEnabled(v_type) || shared.Count() >= max_route || !this.HasVehicleSlot(v_type, 1)) continue;
+
+                local veh_cost = GSEngine.GetPrice(GSVehicle.GetEngineType(v_id));
+                if (this.NeedsMoreCapacityWithoutOverSaturating(v_id, cargo_req, target_rat) && this.EnsureOperatingProfitFunds(min_cash, veh_cost, true)) {
+                    local depot = this.FindClosestDepot(GSVehicle.GetLocation(v_id), v_type);
+                    if (GSMap.IsValidTile(depot)) {
+                        local new_veh = GSVehicle.CloneVehicle(depot, v_id, true);
+                        if (GSVehicle.IsValidVehicle(new_veh)) GSVehicle.StartStopVehicle(new_veh);
+                    }
+                }
+            }
+        }
+    }
+
+    function NeedsMoreCapacityWithoutOverSaturating(v_id, cargo_req, target_rat) {
+        local cargo = this.GetPrimaryCargo(v_id);
+        if (!GSCargo.IsValidCargo(cargo)) return false;
+        for (local i = 0; i < GSOrder.GetOrderCount(v_id); i++) {
+            if (GSOrder.IsGotoStationOrder(v_id, i)) {
+                local st_id = GSStation.GetStationID(GSOrder.GetOrderDestination(v_id, i));
+                if (GSStation.IsValidStation(st_id)) {
+                    local waiting = GSStation.GetCargoWaiting(st_id, cargo);
+                    local rating  = GSStation.GetCargoRating(st_id, cargo);
+                    if (rating >= target_rat && waiting < (cargo_req * 2)) return false;
+                    if (waiting > cargo_req || rating < (target_rat - 15)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function HasTransferOrder(v_id) {
+        for (local i = 0; i < GSOrder.GetOrderCount(v_id); i++) {
+            if ((GSOrder.GetOrderFlags(v_id, i) & GSOrder.OF_TRANSFER) != 0) return true;
+        }
+        return false;
+    }
+
+    function ImproveTownRatingWithTrees(town_id) {
+        if (GSTown.GetRating(town_id, GSCompany.COMPANY_FIRST) >= GSTown.TOWN_RATING_MEDIOCRE) return true;
+        local center = GSTown.GetLocation(town_id);
+        local cx = GSMap.GetTileX(center);
+        local cy = GSMap.GetTileY(center);
+        local planted = 0;
+
+        for (local r = 2; r <= 12 && planted < 40; r++) {
+            for (local dx = -r; dx <= r && planted < 40; dx++) {
+                for (local dy = -r; dy <= r && planted < 40; dy++) {
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (GSMap.IsValidTile(t) && GSTile.IsBuildable(t) && !GSTile.HasTreeOnTile(t) && GSTile.PlantTree(t)) {
+                        planted++;
+                    }
+                }
+            }
+        }
+        return GSTown.GetRating(town_id, GSCompany.COMPANY_FIRST) >= GSTown.TOWN_RATING_MEDIOCRE;
+    }
+
+    // Queries GSInfrastructure piece counts & monthly costs to calculate exact marginal annual upkeep
+    function GetMarginalAnnualInfraCost(v_type, new_pieces) {
+        local cid = GSCompany.COMPANY_FIRST;
+        if (v_type == GSVehicle.VT_AIR) {
+            local cur_aps = GSInfrastructure.GetInfrastructurePieceCount(cid, GSInfrastructure.INFRASTRUCTURE_AIRPORT);
+            local cur_annual = GSInfrastructure.GetMonthlyInfrastructureCosts(cid, GSInfrastructure.INFRASTRUCTURE_AIRPORT) * 12;
+            if (cur_aps <= 0 || cur_annual <= 0) {
+                return 360000; // Baseline annual upkeep for first 2 airports
+            }
+            // OpenTTD scales airport upkeep quadratically (~pieces^1.5)
+            local ratio = (cur_aps + new_pieces).tofloat() / cur_aps.tofloat();
+            local projected_annual = cur_annual * ratio * sqrt(ratio);
+            return (projected_annual - cur_annual).tointeger();
+        } else if (v_type == GSVehicle.VT_ROAD) {
+            local cur_road = GSInfrastructure.GetInfrastructurePieceCount(cid, GSInfrastructure.INFRASTRUCTURE_ROAD);
+            local cur_st   = GSInfrastructure.GetInfrastructurePieceCount(cid, GSInfrastructure.INFRASTRUCTURE_STATION);
+            local road_yr  = GSInfrastructure.GetMonthlyInfrastructureCosts(cid, GSInfrastructure.INFRASTRUCTURE_ROAD) * 12;
+            local st_yr    = GSInfrastructure.GetMonthlyInfrastructureCosts(cid, GSInfrastructure.INFRASTRUCTURE_STATION) * 12;
+
+            local add_road = (cur_road > 0) ? ((road_yr.tofloat() / cur_road.tofloat()) * new_pieces * 1.25) : (new_pieces * 15);
+            local add_st   = (cur_st > 0)   ? ((st_yr.tofloat() / cur_st.tofloat()) * 4 * 1.25)            : 400;
+            return (add_road + add_st).tointeger();
+        }
+        return 0;
+    }
+
+    function GetLiveInterestRatePercent() {
+        if (GSGameSettings.IsValid("difficulty.initial_interest")) {
+            return GSGameSettings.GetValue("difficulty.initial_interest").tofloat();
+        }
+        return 4.0;
+    }
+
+    // Computes true net annual profit after GSInfrastructure upkeep, inflation drift, AND live loan interest on borrowed funds
+    function AdjustNetProfitForGameSettings(raw_annual_net, v_type, infra_pieces, capex_needed = 0) {
+        local infra_on = GSGameSettings.IsValid("economy.infrastructure_maintenance") && (GSGameSettings.GetValue("economy.infrastructure_maintenance") == 1);
+        local inflation_on = GSGameSettings.IsValid("economy.inflation") && (GSGameSettings.GetValue("economy.inflation") == 1);
+
+        local annual_infra_drag = infra_on ? this.GetMarginalAnnualInfraCost(v_type, infra_pieces) : 0;
+        local true_net = raw_annual_net - annual_infra_drag;
+
+        // Calculate how much new loan borrowing this project requires and subtract its annual interest cost
+        local min_cash = GSController.GetSetting("min_cash_reserve") * 1000;
+        local cash = GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST);
+        local target_cash = min_cash + capex_needed;
+        local borrowed_needed = (cash < target_cash && cash > -500000) ? (target_cash - cash) : 0;
+
+        if (borrowed_needed > 0) {
+            local rate_pct = this.GetLiveInterestRatePercent();
+            local annual_interest_drag = (borrowed_needed * (rate_pct / 100.0)).tointeger();
+            true_net -= annual_interest_drag;
+        }
+
+        // Under OpenTTD inflation, costs rise ~1% faster per year than ticket revenue -> apply 15% safety margin
+        if (inflation_on && true_net > 0) {
+            true_net = true_net * 0.85;
+        }
+        return true_net;
+    }
+
+    function BuildProfitableAirRoute(min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_AIR, 2)) {
+            this.TryRecycleLowestProfitVehicle(GSVehicle.VT_AIR);
+            if (!this.HasVehicleSlot(GSVehicle.VT_AIR, 2)) return;
+        }
+        local pass_cargo = this.GetPassengerCargoID();
+        local airport_type = this.SelectBestAirportType();
+        if (airport_type == GSAirport.AT_INVALID) return;
+
+        local is_small = (airport_type == GSAirport.AT_SMALL || airport_type == GSAirport.AT_COMMUTER);
+        local best_plane = this.FindBestAircraft(pass_cargo, is_small);
+        if (!GSEngine.IsValidEngine(best_plane)) {
+            GSLog.Info("Diag: No buildable aircraft available in current year.");
+            return;
+        }
+
+        local towns = GSTownList();
+        towns.Valuate(GSTown.GetPopulation);
+        towns.Sort(GSList.SORT_BY_VALUE, false);
+        local town_a = -1;
+        local town_b = -1;
+        local dist = 0;
+
+        foreach (t1, pop1 in towns) {
+            if (pop1 < 400 || this.TownHasOurAirport(t1) || (this.town_cooldown.rawin(t1) && (GSController.GetTick() - this.town_cooldown[t1]) < 15000)) continue;
+            foreach (t2, pop2 in towns) {
+                if (t1 == t2 || pop2 < 400 || this.TownHasOurAirport(t2) || (this.town_cooldown.rawin(t2) && (GSController.GetTick() - this.town_cooldown[t2]) < 15000)) continue;
+                local d = GSTile.GetDistanceManhattanToTile(GSTown.GetLocation(t1), GSTown.GetLocation(t2));
+                if (d >= 70 && d <= 260) {
+                    town_a = t1;
+                    town_b = t2;
+                    dist = d;
+                    break;
+                }
+            }
+            if (town_a != -1) break;
+        }
+        if (town_a == -1) return;
+
+        local total_capex = (GSAirport.GetPrice(airport_type) * 2) + (GSEngine.GetPrice(best_plane) * 2) + 85000;
+        local speed = GSEngine.GetMaxSpeed(best_plane);
+        local cap = GSEngine.GetCapacity(best_plane);
+        local transit_days = (dist * 20) / (speed > 0 ? speed : 200);
+        if (transit_days < 4) transit_days = 4;
+        local raw_air_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * cap * 0.85) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_plane)) * 2;
+        local annual_net = this.AdjustNetProfitForGameSettings(raw_air_net, GSVehicle.VT_AIR, 2, total_capex);
+        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return;
+
+        local res_w = this.TARGET_AP_WIDTH;
+        local res_h = this.TARGET_AP_HEIGHT;
+        local rad = GSAirport.GetAirportCoverageRadius(airport_type);
+        local plot_a = this.FindBestAirportSiteWithCost(town_a, res_w, res_h, rad);
+        local plot_b = this.FindBestAirportSiteWithCost(town_b, res_w, res_h, rad);
+        if (plot_a == null || plot_b == null) {
+            GSLog.Info("Diag: No terraformable 9x11 airport plot near " + GSTown.GetName(town_a) + " or " + GSTown.GetName(town_b));
+            if (plot_a == null) this.town_cooldown[town_a] <- GSController.GetTick();
+            if (plot_b == null) this.town_cooldown[town_b] <- GSController.GetTick();
+            return;
+        }
+
+        local combined_capex = total_capex + plot_a.cost + plot_b.cost;
+        if (!this.EnsureOperatingProfitFunds(min_cash, combined_capex, true)) return;
+        if (!this.ImproveTownRatingWithTrees(town_a) || !this.ImproveTownRatingWithTrees(town_b)) return;
+
+        if (!this.TerraformAndVerifySite(plot_a, res_w, res_h) || !this.TerraformAndVerifySite(plot_b, res_w, res_h)) return;
+        local site_a = plot_a.tile;
+        local site_b = plot_b.tile;
+        GSLog.Info("Terraformed 9x11 airport plots (" + GSTown.GetName(town_a) + ": £" + plot_a.cost + ", " + GSTown.GetName(town_b) + ": £" + plot_b.cost + ")");
+
+        if (!GSAirport.BuildAirport(site_a, airport_type, GSStation.STATION_NEW)) return;
+        if (!GSAirport.BuildAirport(site_b, airport_type, GSStation.STATION_NEW)) {
+            GSAirport.RemoveAirport(site_a);
+            return;
+        }
+
+        if (airport_type != GSAirport.AT_INTERCON) {
+            this.ReserveAirportLand(site_a, res_w, res_h);
+            this.ReserveAirportLand(site_b, res_w, res_h);
+        }
+
+        local hangar_a = GSAirport.GetHangarOfAirport(site_a);
+        local p1 = GSVehicle.BuildVehicle(hangar_a, best_plane);
+        if (GSVehicle.IsValidVehicle(p1)) {
+            GSOrder.AppendOrder(p1, site_a, GSOrder.OF_NONE);
+            GSOrder.AppendOrder(p1, site_b, GSOrder.OF_NONE);
+            GSVehicle.StartStopVehicle(p1);
+            local p2 = GSVehicle.CloneVehicle(hangar_a, p1, true);
+            if (GSVehicle.IsValidVehicle(p2)) GSVehicle.StartStopVehicle(p2);
+            this.SendROIAdvisoryNews("Profitable Air Route: " + GSTown.GetName(town_a) + " <-> " + GSTown.GetName(town_b), pass_cargo, site_a);
+            if (this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) {
+                this.BuildAirportFeederLoop(town_a, site_a, res_w, res_h, pass_cargo);
+                this.BuildAirportFeederLoop(town_b, site_b, res_w, res_h, pass_cargo);
+            }
+        }
+    }
+
+    function ReserveAirportLand(top_left, w, h) {
+        local x0 = GSMap.GetTileX(top_left);
+        local y0 = GSMap.GetTileY(top_left);
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        local marked = false;
+
+        for (local dx = 0; dx < w; dx++) {
+            for (local dy = 0; dy < h; dy++) {
+                local t = GSMap.GetTileIndex(x0 + dx, y0 + dy);
+                if (GSMap.IsValidTile(t) && !GSTile.IsStationTile(t) && GSTile.IsBuildable(t)) {
+                    // Place a single-tile road stub so town buildings cannot encroach on the 9x11 plot
+                    GSRoad.BuildRoad(t, t);
+                    if (!marked) {
+                        GSSign.BuildSign(t, "9x11 Airport Reserve");
+                        marked = true;
+                    }
+                }
+            }
+        }
+    }
+
+    function BuildAirportFeederLoop(town_id, airport_tile, w, h, pass_cargo) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 1)) return;
+        local airport_st_id = GSStation.GetStationID(airport_tile);
+        local best_bus = this.FindBestRoadVehicleForCargo(pass_cargo);
+        if (!GSStation.IsValidStation(airport_st_id) || !GSEngine.IsValidEngine(best_bus)) return;
+
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        local town_stop = this.FindCompetitiveOrCentralRoadSpot(town_id, -1);
+        local ap_stop = this.FindAdjacentFlatPerimeterTile(airport_tile, w, h);
+        if (!GSMap.IsValidTile(town_stop) || !GSMap.IsValidTile(ap_stop)) return;
+        local ap_front = this.FindFlatNeighborExcluding(ap_stop, airport_tile, w, h);
+        local town_front = this.GetAdjacentRoadTile(town_stop);
+        if (!GSMap.IsValidTile(ap_front) || !GSMap.IsValidTile(town_front)) return;
+
+        if (!GSRoad.BuildRoadStation(ap_stop, ap_front, GSRoad.ROADVEHTYPE_BUS, airport_st_id)) return;
+        if (!GSRoad.BuildDriveThroughRoadStation(town_stop, town_front, GSRoad.ROADVEHTYPE_BUS, GSStation.STATION_NEW)) return;
+        this.MarkStationProtected(town_stop);
+
+        if (!this.BuildSimpleRoad(town_stop, ap_front)) return;
+
+        local depot_tile = this.BuildDepotNear(ap_front);
+        if (!GSMap.IsValidTile(depot_tile)) return;
+        local shuttle = GSVehicle.BuildVehicle(depot_tile, best_bus);
+        if (GSVehicle.IsValidVehicle(shuttle)) {
+            GSOrder.AppendOrder(shuttle, town_stop, GSOrder.OF_NONE);
+            GSOrder.AppendOrder(shuttle, ap_stop, GSOrder.OF_TRANSFER | GSOrder.OF_UNLOAD);
+            GSVehicle.StartStopVehicle(shuttle);
+        }
+    }
+
+    function FindAdjacentFlatPerimeterTile(top_left, w, h) {
+        local x0 = GSMap.GetTileX(top_left);
+        local y0 = GSMap.GetTileY(top_left);
+        for (local dx = -1; dx <= w; dx++) {
+            for (local dy = -1; dy <= h; dy++) {
+                if ((dx >= 0 && dx < w && dy >= 0 && dy < h) || ((dx == -1 || dx == w) && (dy == -1 || dy == h))) continue;
+                local t = GSMap.GetTileIndex(x0 + dx, y0 + dy);
+                if (GSMap.IsValidTile(t) && GSTile.IsBuildable(t) && this.EnsureTileFlat(t)) return t;
+            }
+        }
+        return -1;
+    }
+
+    function FindFlatNeighborExcluding(tile, ap_tl, w, h) {
+        local offsets = [[1,0], [-1,0], [0,1], [0,-1]];
+        local x = GSMap.GetTileX(tile);
+        local y = GSMap.GetTileY(tile);
+        local ax0 = GSMap.GetTileX(ap_tl);
+        local ay0 = GSMap.GetTileY(ap_tl);
+        foreach (off in offsets) {
+            local nx = x + off[0];
+            local ny = y + off[1];
+            if (nx >= ax0 && nx < (ax0 + w) && ny >= ay0 && ny < (ay0 + h)) continue;
+            local adj = GSMap.GetTileIndex(nx, ny);
+            if (GSMap.IsValidTile(adj) && (GSTile.IsBuildable(adj) || GSRoad.IsRoadTile(adj)) && this.EnsureTileFlat(adj)) return adj;
+        }
+        return -1;
+    }
+
+    // Walks existing connected road tiles to verify true path connectivity between distant tiles
+    function IsRoadNetworkConnected(start_tile, goal_tile) {
+        if (start_tile == goal_tile) return true;
+        if (!GSRoad.IsRoadTile(start_tile) || !GSRoad.IsRoadTile(goal_tile)) return false;
+
+        local queue = [start_tile];
+        local visited = {};
+        visited[start_tile] <- true;
+        local head = 0;
+        local offsets = [[1,0], [-1,0], [0,1], [0,-1]];
+
+        while (head < queue.len() && head < 2500) {
+            local cur = queue[head++];
+            if (cur == goal_tile) return true;
+
+            local cx = GSMap.GetTileX(cur);
+            local cy = GSMap.GetTileY(cur);
+            foreach (off in offsets) {
+                local adj = GSMap.GetTileIndex(cx + off[0], cy + off[1]);
+                if (!GSMap.IsValidTile(adj) || visited.rawin(adj)) continue;
+                if (GSRoad.AreRoadTilesConnected(cur, adj)) {
+                    visited[adj] <- true;
+                    queue.append(adj);
+                }
+            }
+        }
+        return false;
+    }
+
+    function BuildSimpleRoad(tile_a, tile_b) {
+        if (this.IsRoadNetworkConnected(tile_a, tile_b)) return true;
+
+        local corner1 = GSMap.GetTileIndex(GSMap.GetTileX(tile_b), GSMap.GetTileY(tile_a));
+        this.BuildStraightRoadWithBridgesTunnels(tile_a, corner1);
+        this.BuildStraightRoadWithBridgesTunnels(corner1, tile_b);
+        if (this.IsRoadNetworkConnected(tile_a, tile_b)) return true;
+
+        local corner2 = GSMap.GetTileIndex(GSMap.GetTileX(tile_a), GSMap.GetTileY(tile_b));
+        this.BuildStraightRoadWithBridgesTunnels(tile_a, corner2);
+        this.BuildStraightRoadWithBridgesTunnels(corner2, tile_b);
+        if (this.IsRoadNetworkConnected(tile_a, tile_b)) return true;
+
+        return this.BuildRoadBFS(tile_a, tile_b);
+    }
+
+    function BuildRoadBFS(start_tile, goal_tile) {
+        local max_dist = GSTile.GetDistanceManhattanToTile(start_tile, goal_tile);
+        if (max_dist > 110) return false;
+
+        local queue = [start_tile];
+        local came_from = {};
+        came_from[start_tile] <- -1;
+        local head = 0;
+        local offsets = [[1,0], [-1,0], [0,1], [0,-1]];
+
+        while (head < queue.len() && head < 3500) {
+            local cur = queue[head++];
+            if (cur == goal_tile || this.IsRoadNetworkConnected(cur, goal_tile)) {
+                local step = cur;
+                while (came_from[step] != -1) {
+                    local prev = came_from[step];
+                    GSRoad.BuildRoad(prev, step);
+                    step = prev;
+                }
+                return this.IsRoadNetworkConnected(start_tile, goal_tile);
+            }
+
+            local cx = GSMap.GetTileX(cur);
+            local cy = GSMap.GetTileY(cur);
+            foreach (off in offsets) {
+                local nxt = GSMap.GetTileIndex(cx + off[0], cy + off[1]);
+                if (!GSMap.IsValidTile(nxt) || came_from.rawin(nxt)) continue;
+                if (GSTile.GetDistanceManhattanToTile(nxt, goal_tile) > (max_dist + 25)) continue;
+
+                if (GSRoad.IsRoadTile(nxt) || (GSTile.IsBuildable(nxt) && !GSTile.IsWaterTile(nxt))) {
+                    came_from[nxt] <- cur;
+                    queue.append(nxt);
+                }
+            }
+        }
+        return false;
+    }
+
+    // Compares exact GSTestMode() costs for Terraforming vs Tunnel vs Bridge and executes the cheapest option
+    function SolveCheapestRoadCrossing(cur, dx, dy, x2, y2) {
+        local cx = GSMap.GetTileX(cur);
+        local cy = GSMap.GetTileY(cur);
+        local best_choice = null;
+        local best_cost = 999999999;
+
+        // Option 1: Simulate Tunnel cost
+        {
+            local test = GSTestMode();
+            local acc = GSAccounting();
+            if (GSTunnel.BuildTunnel(GSVehicle.VT_ROAD, cur)) {
+                local other_end = GSTunnel.GetOtherTunnelEnd(cur);
+                if (GSMap.IsValidTile(other_end)) {
+                    local ox = GSMap.GetTileX(other_end);
+                    local oy = GSMap.GetTileY(other_end);
+                    if ((dx == 0 || (dx > 0 && ox <= x2) || (dx < 0 && ox >= x2)) &&
+                        (dy == 0 || (dy > 0 && oy <= y2) || (dy < 0 && oy >= y2))) {
+                        local c = acc.GetCosts();
+                        if (c >= 0 && c < best_cost) {
+                            best_cost = c;
+                            best_choice = { mode = "tunnel", end_tile = other_end, b_type = -1, cost = c };
+                        }
+                    }
+                }
+            }
+        }
+
+        // Option 2 & 3: Compare Bridge vs Terraforming across spans 2..15
+        for (local span = 2; span <= 15; span++) {
+            local tx = cx + (dx * span);
+            local ty = cy + (dy * span);
+            if ((dx > 0 && tx > x2) || (dx < 0 && tx < x2) || (dy > 0 && ty > y2) || (dy < 0 && ty < y2)) break;
+            local target = GSMap.GetTileIndex(tx, ty);
+            if (!GSMap.IsValidTile(target)) break;
+
+            // 2a. Simulate Bridge cost
+            local bridges = GSBridgeList_Length(span + 1);
+            if (bridges.Count() > 0) {
+                local b_type = bridges.Begin();
+                local test = GSTestMode();
+                local acc = GSAccounting();
+                if (GSBridge.BuildBridge(GSVehicle.VT_ROAD, b_type, cur, target)) {
+                    local c = acc.GetCosts();
+                    if (c >= 0 && c < best_cost) {
+                        best_cost = c;
+                        best_choice = { mode = "bridge", end_tile = target, b_type = b_type, cost = c };
+                    }
+                }
+            }
+
+            // 2b. Simulate Terraforming (leveling cur..target to flat grade + laying road) for short/medium bumps (span <= 6)
+            if (span <= 6) {
+                local test = GSTestMode();
+                local acc = GSAccounting();
+                if (GSTile.LevelTiles(cur, target)) {
+                    local ok = true;
+                    for (local s = 0; s < span; s++) {
+                        local t1 = GSMap.GetTileIndex(cx + (dx * s), cy + (dy * s));
+                        local t2 = GSMap.GetTileIndex(cx + (dx * (s + 1)), cy + (dy * (s + 1)));
+                        if (!GSRoad.BuildRoad(t1, t2)) { ok = false; break; }
+                    }
+                    if (ok) {
+                        local c = acc.GetCosts();
+                        if (c >= 0 && c < best_cost) {
+                            best_cost = c;
+                            best_choice = { mode = "terraform", end_tile = target, b_type = -1, cost = c };
+                        }
+                    }
+                }
+            }
+        }
+
+        if (best_choice == null) return -1;
+
+        // Execute the winning lowest-cost engineering option
+        if (best_choice.mode == "tunnel") {
+            if (GSTunnel.BuildTunnel(GSVehicle.VT_ROAD, cur)) {
+                GSLog.Info("Road obstacle solved via Tunnel (£" + best_choice.cost + ")");
+                return best_choice.end_tile;
+            }
+        } else if (best_choice.mode == "bridge") {
+            if (GSBridge.BuildBridge(GSVehicle.VT_ROAD, best_choice.b_type, cur, best_choice.end_tile)) {
+                GSLog.Info("Road obstacle solved via Bridge (£" + best_choice.cost + ")");
+                return best_choice.end_tile;
+            }
+        } else if (best_choice.mode == "terraform") {
+            if (GSTile.LevelTiles(cur, best_choice.end_tile)) {
+                local ex = GSMap.GetTileX(best_choice.end_tile);
+                local ey = GSMap.GetTileY(best_choice.end_tile);
+                local sx = cx;
+                local sy = cy;
+                while (sx != ex || sy != ey) {
+                    local t1 = GSMap.GetTileIndex(sx, sy);
+                    local t2 = GSMap.GetTileIndex(sx + dx, sy + dy);
+                    if (!GSRoad.BuildRoad(t1, t2)) return -1;
+                    sx += dx;
+                    sy += dy;
+                }
+                GSLog.Info("Road obstacle solved via Terraforming (£" + best_choice.cost + ")");
+                return best_choice.end_tile;
+            }
+        }
+        return -1;
+    }
+
+    function BuildStraightRoadWithBridgesTunnels(start_tile, end_tile) {
+        local x1 = GSMap.GetTileX(start_tile);
+        local y1 = GSMap.GetTileY(start_tile);
+        local x2 = GSMap.GetTileX(end_tile);
+        local y2 = GSMap.GetTileY(end_tile);
+        if (x1 == x2 && y1 == y2) return true;
+        local dx = (x2 > x1) ? 1 : ((x2 < x1) ? -1 : 0);
+        local dy = (y2 > y1) ? 1 : ((y2 < y1) ? -1 : 0);
+        local cx = x1;
+        local cy = y1;
+
+        while (cx != x2 || cy != y2) {
+            local cur = GSMap.GetTileIndex(cx, cy);
+            local nxt = GSMap.GetTileIndex(cx + dx, cy + dy);
+            if (GSRoad.BuildRoad(cur, nxt)) {
+                cx += dx;
+                cy += dy;
+                continue;
+            }
+
+            local resolved_tile = this.SolveCheapestRoadCrossing(cur, dx, dy, x2, y2);
+            if (GSMap.IsValidTile(resolved_tile)) {
+                cx = GSMap.GetTileX(resolved_tile);
+                cy = GSMap.GetTileY(resolved_tile);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    function SelectBestAirportType() {
+        local yr = GSDate.GetYear(GSDate.GetCurrentDate());
+        // Before 1980, prefer Commuter/Large/Small airports to keep GSInfrastructure upkeep low while reserving 9x11 land
+        local candidates = (yr < 1980)
+            ? [GSAirport.AT_COMMUTER, GSAirport.AT_LARGE, GSAirport.AT_SMALL, GSAirport.AT_METROPOLITAN, GSAirport.AT_INTERNATIONAL, GSAirport.AT_INTERCON]
+            : [GSAirport.AT_INTERCON, GSAirport.AT_INTERNATIONAL, GSAirport.AT_METROPOLITAN, GSAirport.AT_LARGE, GSAirport.AT_COMMUTER, GSAirport.AT_SMALL];
+
+        foreach (at in candidates) {
+            if (GSAirport.IsValidAirportType(at)) return at;
+        }
+        return GSAirport.AT_INVALID;
+    }
+
+    function FindBestAircraft(pass_cargo, is_small_airport) {
+        local best_e = -1;
+        local best_score = -1;
+        foreach (e_id, _ in GSEngineList(GSVehicle.VT_AIR)) {
+            if (!GSEngine.IsBuildable(e_id) || GSEngine.GetPlaneType(e_id) == GSAirport.PT_HELICOPTER) continue;
+            if (is_small_airport && GSEngine.GetPlaneType(e_id) == GSAirport.PT_BIG_PLANE) continue;
+            if (GSEngine.GetCargoType(e_id) != pass_cargo && !GSEngine.CanRefitCargo(e_id, pass_cargo)) continue;
+            local cap = GSEngine.GetCapacity(e_id);
+            local spd = GSEngine.GetMaxSpeed(e_id);
+            local run_cost = GSEngine.GetRunningCost(e_id);
+            // Penalize extreme supersonic fuel burn so standard profitable airliners beat Concorde on short/medium routes
+            local score = (cap * spd) - (run_cost / 12);
+            if (score > best_score) { best_score = score; best_e = e_id; }
+        }
+        return best_e;
+    }
+
+    function TownHasOurAirport(town_id) {
+        local t_tile = GSTown.GetLocation(town_id);
+        foreach (st_id, _ in GSStationList(GSStation.STATION_AIRPORT)) {
+            if (GSTile.GetDistanceManhattanToTile(t_tile, GSStation.GetLocation(st_id)) < 25) return true;
+        }
+        return false;
+    }
+
+    // Evaluates exact terraforming cost via GSTestMode() + passenger catchment around a town
+    function EvaluateAirportPlot(top_left, w, h, rad) {
+        local x0 = GSMap.GetTileX(top_left);
+        local y0 = GSMap.GetTileY(top_left);
+        local end_tile = GSMap.GetTileIndex(x0 + w - 1, y0 + h - 1);
+        if (!GSMap.IsValidTile(end_tile)) return null;
+
+        // Ensure no water, stations, town roads, or company buildings block the 9x11 footprint
+        for (local dx = 0; dx < w; dx++) {
+            for (local dy = 0; dy < h; dy++) {
+                local t = GSMap.GetTileIndex(x0 + dx, y0 + dy);
+                if (!GSMap.IsValidTile(t) || GSTile.IsWaterTile(t) || !GSTile.IsBuildable(t)) return null;
+            }
+        }
+
+        local pass_cargo = this.GetPassengerCargoID();
+        local acc = GSCargo.IsValidCargo(pass_cargo) ? GSTile.GetCargoAcceptance(top_left, pass_cargo, w, h, rad) : 8;
+        local prod = GSCargo.IsValidCargo(pass_cargo) ? GSTile.GetCargoProduction(top_left, pass_cargo, w, h, rad) : 8;
+        if (acc < 4 && prod < 4) return null;
+
+        // Already flat -> £0 terraforming cost
+        if (this.IsRectangleFlat(top_left, w, h)) {
+            return { tile = top_left, cost = 0, catch_score = acc + prod };
+        }
+
+        // Simulate leveling in GSTestMode() to measure exact terraforming cost
+        local terraform_cost = -1;
+        {
+            local test = GSTestMode();
+            local acc_tracker = GSAccounting();
+            if (GSTile.LevelTiles(top_left, end_tile)) {
+                terraform_cost = acc_tracker.GetCosts();
+            }
+        }
+
+        if (terraform_cost < 0 || terraform_cost > 450000) return null;
+        return { tile = top_left, cost = terraform_cost, catch_score = acc + prod };
+    }
+
+    // Scans all 9x11 plots around town, compares terraforming costs, and returns { tile, cost }
+    function FindBestAirportSiteWithCost(town_id, w, h, rad) {
+        local center = GSTown.GetLocation(town_id);
+        local cx = GSMap.GetTileX(center);
+        local cy = GSMap.GetTileY(center);
+        local max_r = rad + 12;
+
+        local best_plot = null;
+        local best_rank = 999999999;
+
+        for (local r = 2; r <= max_r; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    // Only evaluate perimeter ring at radius r to avoid duplicate tile checks
+                    if (abs(dx) != r && abs(dy) != r) continue;
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(t)) continue;
+
+                    local res = this.EvaluateAirportPlot(t, w, h, rad);
+                    if (res != null) {
+                        // Rank favors lowest terraforming cost while rewarding strong passenger catchment
+                        local rank = res.cost - (res.catch_score * 400);
+                        if (rank < best_rank) {
+                            best_rank = rank;
+                            best_plot = res;
+                        }
+                    }
+                }
+            }
+            // If we already found a £0 flat plot right inside town catchment, stop scanning further out
+            if (best_plot != null && best_plot.cost == 0 && r >= (rad + 4)) break;
+        }
+
+        if (best_plot != null) return best_plot;
+
+        // Fallback: reclaim shallow coastal/sea land right next to town
+        for (local r = 2; r <= max_r; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    if (abs(dx) != r && abs(dy) != r) continue;
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (GSMap.IsValidTile(t) && this.TryReclaimCoastalSite(t, w, h)) {
+                        GSLog.Info("Reclaimed coastal land for 9x11 airport near " + GSTown.GetName(town_id) + "!");
+                        return { tile = t, cost = 60000 };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    function TerraformAndVerifySite(plot, w, h) {
+        if (plot == null || !GSMap.IsValidTile(plot.tile)) return false;
+        if (this.IsRectangleFlat(plot.tile, w, h)) return true;
+
+        local x0 = GSMap.GetTileX(plot.tile);
+        local y0 = GSMap.GetTileY(plot.tile);
+        local end_tile = GSMap.GetTileIndex(x0 + w - 1, y0 + h - 1);
+        GSTile.LevelTiles(plot.tile, end_tile);
+        return GSTile.IsBuildableRectangle(plot.tile, w, h) && this.IsRectangleFlat(plot.tile, w, h);
+    }
+
+    // Raises shallow sea/coast tiles to height 1 to reclaim a flat 9x11 airport peninsula
+    function TryReclaimCoastalSite(top_left, w, h) {
+        local x0 = GSMap.GetTileX(top_left);
+        local y0 = GSMap.GetTileY(top_left);
+        local water_tiles = 0;
+
+        // Verify rectangle has at least some water to reclaim and no existing buildings/stations/bridges
+        for (local dx = 0; dx < w; dx++) {
+            for (local dy = 0; dy < h; dy++) {
+                local t = GSMap.GetTileIndex(x0 + dx, y0 + dy);
+                if (!GSMap.IsValidTile(t)) return false;
+                if (GSTile.IsWaterTile(t)) {
+                    water_tiles++;
+                } else if (!GSTile.IsBuildable(t)) {
+                    return false; // Don't bulldoze town skyscrapers/roads
+                }
+                if (GSTile.GetMaxHeight(t) > 2) return false;
+            }
+        }
+        if (water_tiles == 0 || water_tiles > (w * h - 4)) return false; // Must anchor to at least 4 coastal land tiles
+
+        // Raise water tiles up to height 1, then level the 9x11 footprint
+        for (local pass = 0; pass < 2; pass++) {
+            for (local dx = 0; dx <= w; dx++) {
+                for (local dy = 0; dy <= h; dy++) {
+                    local t = GSMap.GetTileIndex(x0 + dx, y0 + dy);
+                    if (GSMap.IsValidTile(t) && GSTile.GetMaxHeight(t) == 0) {
+                        GSTile.RaiseTile(t, GSTile.SLOPE_NWS);
+                    }
+                }
+            }
+        }
+
+        local end_tile = GSMap.GetTileIndex(x0 + w - 1, y0 + h - 1);
+        GSTile.LevelTiles(top_left, end_tile);
+        return GSTile.IsBuildableRectangle(top_left, w, h) && this.IsRectangleFlat(top_left, w, h);
+    }
+
+    function IsRectangleFlat(top_left, w, h) {
+        local x0 = GSMap.GetTileX(top_left);
+        local y0 = GSMap.GetTileY(top_left);
+        for (local dx = 0; dx < w; dx++) {
+            for (local dy = 0; dy < h; dy++) {
+                local t = GSMap.GetTileIndex(x0 + dx, y0 + dy);
+                if (!GSMap.IsValidTile(t) || GSTile.GetSlope(t) != GSTile.SLOPE_FLAT) return false;
+            }
+        }
+        return true;
+    }
+
+    function BuildProfitableCargoRoute(min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) {
+            this.TryRecycleLowestProfitVehicle(GSVehicle.VT_ROAD);
+            if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) return;
+        }
+        local industries = GSIndustryList();
+        local src_ind = -1;
+        local dst_ind = -1;
+        local target_cargo = -1;
+        local dist = 0;
+
+        foreach (ind_a, _ in industries) {
+            if (this.IndustryHasOurTruckStop(ind_a)) continue;
+            foreach (c_id, _ in GSCargoList_IndustryProducing(ind_a)) {
+                if (GSCargo.HasCargoClass(c_id, GSCargo.CC_PASSENGERS) || GSCargo.HasCargoClass(c_id, GSCargo.CC_MAIL) || GSIndustry.GetLastMonthProduction(ind_a, c_id) < 30) continue;
+                foreach (ind_b, _ in industries) {
+                    if (ind_a == ind_b || !GSCargoList_IndustryAccepting(ind_b).HasItem(c_id)) continue;
+                    local d = GSTile.GetDistanceManhattanToTile(GSIndustry.GetLocation(ind_a), GSIndustry.GetLocation(ind_b));
+                    if (d >= 20 && d <= 90) {
+                        src_ind = ind_a;
+                        dst_ind = ind_b;
+                        target_cargo = c_id;
+                        dist = d;
+                        break;
+                    }
+                }
+                if (src_ind != -1) break;
+            }
+            if (src_ind != -1) break;
+        }
+        if (src_ind == -1) return;
+
+        local best_truck = this.FindBestRoadVehicleForCargo(target_cargo);
+        if (!GSEngine.IsValidEngine(best_truck)) return;
+
+        local total_capex = (dist * 550) + 22000 + (GSEngine.GetPrice(best_truck) * 2);
+        local speed = GSEngine.GetMaxSpeed(best_truck);
+        local cap = GSEngine.GetCapacity(best_truck);
+        local transit_days = (dist * 25) / (speed > 0 ? speed : 40);
+        if (transit_days < 5) transit_days = 5;
+        local raw_cargo_net = (((GSCargo.GetCargoIncome(target_cargo, dist, transit_days) * cap * 0.90) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_truck)) * 2;
+        local annual_net = this.AdjustNetProfitForGameSettings(raw_cargo_net, GSVehicle.VT_ROAD, dist + 6, total_capex);
+        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return;
+
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        local spot_a = this.FindBuildSpotNearIndustry(src_ind);
+        local spot_b = this.FindBuildSpotNearIndustry(dst_ind);
+        local front_a = this.FindFlatNeighbor(spot_a);
+        local front_b = this.FindFlatNeighbor(spot_b);
+        if (!GSMap.IsValidTile(front_a) || !GSMap.IsValidTile(front_b)) return;
+
+        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+
+        local payback_years = total_capex / annual_net;
+        this.SendROIAdvisoryNews("Profitable Cargo: " + GSCargo.GetCargoLabel(target_cargo) + " (" + GSIndustry.GetName(src_ind) + " -> " + GSIndustry.GetName(dst_ind) + ") repays in ~" + payback_years.tointeger() + " yrs.", target_cargo, GSIndustry.GetLocation(src_ind));
+
+        if (!GSRoad.BuildRoadStation(spot_a, front_a, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) return;
+        this.MarkStationProtected(spot_a);
+
+        if (!GSRoad.BuildRoadStation(spot_b, front_b, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) {
+            GSRoad.RemoveRoadStation(spot_a);
+            return;
+        }
+        this.MarkStationProtected(spot_b);
+
+        if (!this.BuildSimpleRoad(front_a, front_b)) {
+            GSRoad.RemoveRoadStation(spot_a);
+            GSRoad.RemoveRoadStation(spot_b);
+            return;
+        }
+
+        local depot_tile = this.BuildDepotNear(front_a);
+        if (!GSMap.IsValidTile(depot_tile)) return;
+        local t1 = GSVehicle.BuildVehicle(depot_tile, best_truck);
+        if (GSVehicle.IsValidVehicle(t1)) {
+            GSVehicle.RefitVehicle(t1, target_cargo);
+            GSOrder.AppendOrder(t1, spot_a, GSOrder.OF_FULL_LOAD_ANY);
+            GSOrder.AppendOrder(t1, spot_b, GSOrder.OF_UNLOAD);
+            GSVehicle.StartStopVehicle(t1);
+            local t2 = GSVehicle.CloneVehicle(depot_tile, t1, true);
+            if (GSVehicle.IsValidVehicle(t2)) GSVehicle.StartStopVehicle(t2);
+        }
+    }
+
+    function IndustryHasOurTruckStop(ind_id) {
+        local ind_tile = GSIndustry.GetLocation(ind_id);
+        foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
+            if (GSTile.GetDistanceManhattanToTile(ind_tile, GSStation.GetLocation(st_id)) < 12) return true;
+        }
+        return false;
+    }
+
+    // Flattens a single sloped tile (land or road) if affordable and safe; returns true if tile ends up SLOPE_FLAT
+    function EnsureTileFlat(tile) {
+        if (!GSMap.IsValidTile(tile) || GSTile.IsWaterTile(tile)) return false;
+        if (GSTile.GetSlope(tile) == GSTile.SLOPE_FLAT) return true;
+
+        // Simulate leveling in GSTestMode() first to ensure it is allowed and within £35,000 budget
+        local can_level = false;
+        {
+            local test = GSTestMode();
+            local acc = GSAccounting();
+            if (GSTile.LevelTiles(tile, tile) && acc.GetCosts() >= 0 && acc.GetCosts() <= 35000) {
+                can_level = true;
+            }
+        }
+
+        if (can_level) {
+            GSTile.LevelTiles(tile, tile);
+        }
+        return (GSTile.GetSlope(tile) == GSTile.SLOPE_FLAT);
+    }
+
+    function FindBuildSpotNearIndustry(ind_id) {
+        local center = GSIndustry.GetLocation(ind_id);
+        local cx = GSMap.GetTileX(center);
+        local cy = GSMap.GetTileY(center);
+        for (local r = 2; r <= 7; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    local t = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (GSMap.IsValidTile(t) && GSTile.IsBuildable(t) && GSIndustry.GetIndustryID(t) != ind_id && this.EnsureTileFlat(t)) return t;
+                }
+            }
+        }
+        return -1;
+    }
+
+    function FindFlatNeighbor(tile) {
+        if (!GSMap.IsValidTile(tile)) return -1;
+        local x = GSMap.GetTileX(tile);
+        local y = GSMap.GetTileY(tile);
+        foreach (off in [[1,0], [-1,0], [0,1], [0,-1]]) {
+            local adj = GSMap.GetTileIndex(x + off[0], y + off[1]);
+            if (GSMap.IsValidTile(adj) && (GSTile.IsBuildable(adj) || GSRoad.IsRoadTile(adj)) && this.EnsureTileFlat(adj)) return adj;
+        }
+        return -1;
+    }
+
+    function GetAdjacentRoadTile(tile) {
+        if (!GSMap.IsValidTile(tile)) return -1;
+        local x = GSMap.GetTileX(tile);
+        local y = GSMap.GetTileY(tile);
+        foreach (off in [[1,0], [-1,0], [0,1], [0,-1]]) {
+            local adj = GSMap.GetTileIndex(x + off[0], y + off[1]);
+            if (GSMap.IsValidTile(adj) && GSRoad.IsRoadTile(adj)) return adj;
+        }
+        return -1;
+    }
+
+    // Searches outward up to 10 tiles for any flat buildable lot touching a connected road
+    function BuildDepotNear(road_tile) {
+        if (!GSMap.IsValidTile(road_tile)) return -1;
+
+        // 1. Reuse an existing road depot already connected to this road network
+        foreach (d_tile, _ in GSDepotList(GSVehicle.VT_ROAD)) {
+            if (GSTile.GetDistanceManhattanToTile(road_tile, d_tile) <= 18) {
+                local d_front = GSRoad.GetRoadDepotFrontTile(d_tile);
+                if (GSMap.IsValidTile(d_front) && this.IsRoadNetworkConnected(road_tile, d_front)) {
+                    return d_tile;
+                }
+            }
+        }
+
+        // 2. Build a new depot on any flat tile within 10 tiles touching a connected road
+        local cx = GSMap.GetTileX(road_tile);
+        local cy = GSMap.GetTileY(road_tile);
+        local offsets = [[1,0], [-1,0], [0,1], [0,-1]];
+
+        for (local r = 1; r <= 10; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    local lot = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(lot) || !GSTile.IsBuildable(lot) || !this.EnsureTileFlat(lot)) continue;
+
+                    foreach (off in offsets) {
+                        local rd = GSMap.GetTileIndex(GSMap.GetTileX(lot) + off[0], GSMap.GetTileY(lot) + off[1]);
+                        if (!GSMap.IsValidTile(rd) || !GSRoad.IsRoadTile(rd) || GSTile.IsStationTile(rd)) continue;
+                        if (!this.IsRoadNetworkConnected(road_tile, rd)) continue;
+
+                        if (GSRoad.BuildRoadDepot(lot, rd)) {
+                            GSRoad.BuildRoad(lot, rd);
+                            GSLog.Info("Built road depot at tile " + lot + " connected to network.");
+                            return lot;
+                        }
+                    }
+                }
+            }
+        }
+        GSLog.Info("Diag: Could not find flat lot for depot near tile " + road_tile);
+        return -1;
+    }
+
+    function GetPassengerCargoID() {
+        foreach (c_id, _ in GSCargoList()) {
+            if (GSCargo.HasCargoClass(c_id, GSCargo.CC_PASSENGERS)) return c_id;
+        }
+        return -1;
+    }
+
+    function FindBestRoadVehicleForCargo(cargo_id) {
+        local best_e = -1;
+        local best_score = -1;
+        foreach (e_id, _ in GSEngineList(GSVehicle.VT_ROAD)) {
+            if (!GSEngine.IsBuildable(e_id)) continue;
+            if (GSEngine.GetRoadType(e_id) != GSRoad.ROADTYPE_ROAD) continue; // Never pick trams for road depots!
+            if (GSEngine.GetCargoType(e_id) != cargo_id && !GSEngine.CanRefitCargo(e_id, cargo_id)) continue;
+            local cap = GSEngine.GetCapacity(e_id);
+            local spd = GSEngine.GetMaxSpeed(e_id);
+            local run_cost = GSEngine.GetRunningCost(e_id);
+            // Penalize extreme supersonic fuel burn so standard profitable airliners beat Concorde on short/medium routes
+            local score = (cap * spd) - (run_cost / 12);
+            if (score > best_score) { best_score = score; best_e = e_id; }
+        }
+        return best_e;
+    }
+
+    function ScoreRoadEngineNetEfficiency(e_id) {
+        local cap = GSEngine.GetCapacity(e_id);
+        local spd = GSEngine.GetMaxSpeed(e_id);
+        local run = GSEngine.GetRunningCost(e_id);
+        return (cap * spd * 14) - run;
+    }
+
+    function TriggerSmartUpgrade(v_id, v_type, upg_mode) {
+        local now = GSController.GetTick();
+        if (this.upgrade_cooldown.rawin(v_id) && (now - this.upgrade_cooldown[v_id]) < 25000) return;
+
+        local current_engine = GSVehicle.GetEngineType(v_id);
+        local cargo = this.GetPrimaryCargo(v_id);
+        if (!GSCargo.IsValidCargo(cargo)) return;
+        local best_engine = current_engine;
+        local best_score = (upg_mode == 0) ? GSEngine.GetMaxSpeed(current_engine) : GSEngine.GetCapacity(current_engine);
+
+        if (v_type == GSVehicle.VT_ROAD) {
+            best_score = this.ScoreRoadEngineNetEfficiency(current_engine);
+        } else if (v_type == GSVehicle.VT_RAIL) {
+            best_score = this.ScoreRailLocoNetEfficiency(current_engine, upg_mode);
+        } else if (v_type == GSVehicle.VT_WATER) {
+            best_score = this.ScoreShipNetEfficiency(current_engine);
+        }
+
+        foreach (e_id, _ in GSEngineList(v_type)) {
+            if (!GSEngine.IsBuildable(e_id) || GSEngine.IsWagon(e_id)) continue;
+            if (v_type == GSVehicle.VT_ROAD && GSEngine.GetRoadType(e_id) != GSRoad.ROADTYPE_ROAD) continue;
+            if (!GSEngine.CanRefitCargo(e_id, cargo) && GSEngine.GetCargoType(e_id) != cargo) continue;
+            if (v_type == GSVehicle.VT_RAIL && !GSEngine.HasPowerOnRail(e_id, GSRail.GetRailType(GSVehicle.GetLocation(v_id)))) continue;
+
+            local score = best_score;
+            if (v_type == GSVehicle.VT_ROAD) score = this.ScoreRoadEngineNetEfficiency(e_id);
+            else if (v_type == GSVehicle.VT_RAIL) score = this.ScoreRailLocoNetEfficiency(e_id, upg_mode);
+            else if (v_type == GSVehicle.VT_WATER) score = this.ScoreShipNetEfficiency(e_id);
+            else score = (upg_mode == 0) ? GSEngine.GetMaxSpeed(e_id) : GSEngine.GetCapacity(e_id);
+
+            if (score > best_score) { best_score = score; best_engine = e_id; }
+        }
+
+        if (best_engine != current_engine) {
+            this.upgrade_cooldown[v_id] <- now;
+            local v_grp = GSVehicle.GetGroupID(v_id);
+            // Register native Auto-Replace rule on Default & Route Group; OpenTTD's engine swaps vehicles during normal depot servicing
+            GSGroup.SetAutoReplace(GSGroup.GROUP_DEFAULT, current_engine, best_engine);
+            if (v_grp != GSGroup.GROUP_DEFAULT && GSGroup.IsValidGroup(v_grp)) {
+                GSGroup.SetAutoReplace(v_grp, current_engine, best_engine);
+            }
+        }
+    }
+
+    function PreventBusBunching(bus_gap) {
+        foreach (v_id, _ in GSVehicleList()) {
+            if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD) continue;
+            if (this.held_vehicles.rawin(v_id)) {
+                if (GSVehicle.GetState(v_id) == GSVehicle.VS_STOPPED) GSVehicle.StartStopVehicle(v_id);
+                delete this.held_vehicles[v_id];
+                continue;
+            }
+            if (GSVehicle.GetState(v_id) != GSVehicle.VS_AT_STATION) continue;
+            local cur_st = GSStation.GetStationID(GSVehicle.GetLocation(v_id));
+            local pass_cid = this.GetPassengerCargoID();
+            if (GSStation.IsValidStation(cur_st) && GSCargo.IsValidCargo(pass_cid) && GSStation.GetCargoWaiting(cur_st, pass_cid) > 40) {
+                continue; // Never hold a bus when 40+ passengers are waiting—keep ratings high!
+            }
+            local shared = GSVehicleList_SharedOrders(v_id);
+            if (shared.Count() < 2) continue;
+            local my_tile = GSVehicle.GetLocation(v_id);
+            foreach (other_id, _ in shared) {
+                if (other_id != v_id && GSTile.GetDistanceManhattanToTile(my_tile, GSVehicle.GetLocation(other_id)) < bus_gap) {
+                    GSVehicle.StartStopVehicle(v_id);
+                    this.held_vehicles[v_id] <- true;
+                    break;
+                }
+            }
+        }
+    }
+
+    function GetPrimaryCargo(v_id) {
+        foreach (c_id, _ in GSCargoList()) {
+            if (GSVehicle.GetCapacity(v_id, c_id) > 0) return c_id;
+        }
+        // Fallback to engine's native cargo type for articulated 2-part vehicles where lead cab capacity reads 0
+        local eng = GSVehicle.GetEngineType(v_id);
+        if (GSEngine.IsValidEngine(eng)) {
+            local eng_cargo = GSEngine.GetCargoType(eng);
+            if (GSCargo.IsValidCargo(eng_cargo)) return eng_cargo;
+        }
+        return -1;
+    }
+
+    // Scans GSSubsidyList for unawarded offers and builds them first for 1.5x-4x bonus payouts
+    function HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air) {
+        foreach (sub_id, _ in GSSubsidyList()) {
+            if (!GSSubsidy.IsValidSubsidy(sub_id) || GSSubsidy.IsAwarded(sub_id)) continue;
+
+            local cargo = GSSubsidy.GetCargoType(sub_id);
+            local src_type = GSSubsidy.GetSourceType(sub_id);
+            local src_idx  = GSSubsidy.GetSourceIndex(sub_id);
+            local dst_type = GSSubsidy.GetDestinationType(sub_id);
+            local dst_idx  = GSSubsidy.GetDestinationIndex(sub_id);
+
+            // 1. Town-to-Town Subsidy (Passengers or Mail)
+            if (src_type == GSSubsidy.SPT_TOWN && dst_type == GSSubsidy.SPT_TOWN) {
+                if (!GSTown.IsValidTown(src_idx) || !GSTown.IsValidTown(dst_idx)) continue;
+                local dist = GSTile.GetDistanceManhattanToTile(GSTown.GetLocation(src_idx), GSTown.GetLocation(dst_idx));
+
+                // Long-distance passenger subsidy -> 9x11 Airport route
+                if (can_air && dist >= 75 && GSCargo.HasCargoClass(cargo, GSCargo.CC_PASSENGERS)) {
+                    if (!this.TownHasOurAirport(src_idx) && !this.TownHasOurAirport(dst_idx)) {
+                        if (this.BuildSpecificAirSubsidy(src_idx, dst_idx, cargo, dist, min_cash, max_payback)) return true;
+                    }
+                }
+                // Short/medium town subsidy -> Direct road bus/mail truck line
+                if (can_bus && dist <= 95) {
+                    if (this.BuildSpecificTownRoadSubsidy(src_idx, dst_idx, cargo, dist, min_cash, max_payback)) return true;
+                }
+            }
+
+            // 2. Industry-to-Industry Cargo Subsidy
+            if (can_cargo && src_type == GSSubsidy.SPT_INDUSTRY && dst_type == GSSubsidy.SPT_INDUSTRY) {
+                if (!GSIndustry.IsValidIndustry(src_idx) || !GSIndustry.IsValidIndustry(dst_idx)) continue;
+                if (this.IndustryHasOurTruckStop(src_idx)) continue;
+                local dist = GSTile.GetDistanceManhattanToTile(GSIndustry.GetLocation(src_idx), GSIndustry.GetLocation(dst_idx));
+                if (dist >= 15 && dist <= 105) {
+                    if (this.BuildSpecificIndustrySubsidy(src_idx, dst_idx, cargo, dist, min_cash, max_payback)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function BuildSpecificTownRoadSubsidy(town_a, town_b, cargo_id, dist, min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) return false;
+        local best_veh = this.FindBestRoadVehicleForCargo(cargo_id);
+        if (!GSEngine.IsValidEngine(best_veh)) return false;
+
+        local total_capex = (dist * 550) + 18000 + (GSEngine.GetPrice(best_veh) * 2);
+        local speed = GSEngine.GetMaxSpeed(best_veh);
+        local cap = GSEngine.GetCapacity(best_veh);
+        local transit_days = (dist * 25) / (speed > 0 ? speed : 40);
+        if (transit_days < 5) transit_days = 5;
+
+        // 1.5x subsidy bonus included in ROI check
+        local annual_net = (((GSCargo.GetCargoIncome(cargo_id, dist, transit_days) * 1.5 * cap * 0.80) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_veh)) * 2;
+        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
+
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        local stop_a = this.FindCompetitiveOrCentralRoadSpot(town_a, -1);
+        local stop_b = this.FindCompetitiveOrCentralRoadSpot(town_b, -1);
+        if (!GSMap.IsValidTile(stop_a) || !GSMap.IsValidTile(stop_b)) return false;
+        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return false;
+        if (!this.BuildSimpleRoad(stop_a, stop_b)) return false;
+
+        local front_a = this.GetAdjacentRoadTile(stop_a);
+        local front_b = this.GetAdjacentRoadTile(stop_b);
+        local is_pass = GSCargo.HasCargoClass(cargo_id, GSCargo.CC_PASSENGERS);
+        local veh_road_type = is_pass ? GSRoad.ROADVEHTYPE_BUS : GSRoad.ROADVEHTYPE_TRUCK;
+
+        if (!GSRoad.BuildDriveThroughRoadStation(stop_a, front_a, veh_road_type, GSStation.STATION_NEW)) return false;
+        this.MarkStationProtected(stop_a);
+        if (!GSRoad.BuildDriveThroughRoadStation(stop_b, front_b, veh_road_type, GSStation.STATION_NEW)) { GSRoad.RemoveRoadStation(stop_a); return false; }
+        this.MarkStationProtected(stop_b);
+
+        local depot_tile = this.BuildDepotNear(stop_a);
+        if (!GSMap.IsValidTile(depot_tile)) return false;
+        local v1 = GSVehicle.BuildVehicle(depot_tile, best_veh);
+        if (GSVehicle.IsValidVehicle(v1)) {
+            GSVehicle.RefitVehicle(v1, cargo_id);
+            GSOrder.AppendOrder(v1, stop_a, GSOrder.OF_NONE);
+            GSOrder.AppendOrder(v1, stop_b, GSOrder.OF_NONE);
+            GSVehicle.StartStopVehicle(v1);
+            local v2 = GSVehicle.CloneVehicle(depot_tile, v1, true);
+            if (GSVehicle.IsValidVehicle(v2)) GSVehicle.StartStopVehicle(v2);
+            this.SendROIAdvisoryNews("[SUBSIDY HUNTER] Claimed " + GSCargo.GetCargoLabel(cargo_id) + " subsidy: " + GSTown.GetName(town_a) + " <-> " + GSTown.GetName(town_b), cargo_id, stop_a);
+            return true;
+        }
+        return false;
+    }
+
+    function BuildSpecificIndustrySubsidy(src_ind, dst_ind, target_cargo, dist, min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) return false;
+        local best_truck = this.FindBestRoadVehicleForCargo(target_cargo);
+        if (!GSEngine.IsValidEngine(best_truck)) return false;
+
+        local total_capex = (dist * 550) + 22000 + (GSEngine.GetPrice(best_truck) * 2);
+        local speed = GSEngine.GetMaxSpeed(best_truck);
+        local cap = GSEngine.GetCapacity(best_truck);
+        local transit_days = (dist * 25) / (speed > 0 ? speed : 40);
+        if (transit_days < 5) transit_days = 5;
+
+        local annual_net = (((GSCargo.GetCargoIncome(target_cargo, dist, transit_days) * 1.5 * cap * 0.90) * (365.0 / (transit_days * 2.4))) - GSEngine.GetRunningCost(best_truck)) * 2;
+        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
+
+        GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
+        local spot_a = this.FindBuildSpotNearIndustry(src_ind);
+        local spot_b = this.FindBuildSpotNearIndustry(dst_ind);
+        local front_a = this.FindFlatNeighbor(spot_a);
+        local front_b = this.FindFlatNeighbor(spot_b);
+        if (!GSMap.IsValidTile(front_a) || !GSMap.IsValidTile(front_b)) return false;
+        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return false;
+
+        if (!GSRoad.BuildRoadStation(spot_a, front_a, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) return false;
+        this.MarkStationProtected(spot_a);
+        if (!GSRoad.BuildRoadStation(spot_b, front_b, GSRoad.ROADVEHTYPE_TRUCK, GSStation.STATION_NEW)) { GSRoad.RemoveRoadStation(spot_a); return false; }
+        this.MarkStationProtected(spot_b);
+        if (!this.BuildSimpleRoad(front_a, front_b)) { GSRoad.RemoveRoadStation(spot_a); GSRoad.RemoveRoadStation(spot_b); return false; }
+
+        local depot_tile = this.BuildDepotNear(front_a);
+        if (!GSMap.IsValidTile(depot_tile)) return false;
+        local t1 = GSVehicle.BuildVehicle(depot_tile, best_truck);
+        if (GSVehicle.IsValidVehicle(t1)) {
+            GSVehicle.RefitVehicle(t1, target_cargo);
+            GSOrder.AppendOrder(t1, spot_a, GSOrder.OF_FULL_LOAD_ANY);
+            GSOrder.AppendOrder(t1, spot_b, GSOrder.OF_UNLOAD);
+            GSVehicle.StartStopVehicle(t1);
+            local t2 = GSVehicle.CloneVehicle(depot_tile, t1, true);
+            if (GSVehicle.IsValidVehicle(t2)) GSVehicle.StartStopVehicle(t2);
+            this.SendROIAdvisoryNews("[SUBSIDY HUNTER] Claimed " + GSCargo.GetCargoLabel(target_cargo) + " subsidy: " + GSIndustry.GetName(src_ind) + " -> " + GSIndustry.GetName(dst_ind), target_cargo, spot_a);
+            return true;
+        }
+        return false;
+    }
+
+    function BuildSpecificAirSubsidy(town_a, town_b, pass_cargo, dist, min_cash, max_payback) {
+        if (!this.HasVehicleSlot(GSVehicle.VT_AIR, 2)) return false;
+        local airport_type = this.SelectBestAirportType();
+        if (airport_type == GSAirport.AT_INVALID) return false;
+        local is_small = (airport_type == GSAirport.AT_SMALL || airport_type == GSAirport.AT_COMMUTER);
+        local best_plane = this.FindBestAircraft(pass_cargo, is_small);
+        if (!GSEngine.IsValidEngine(best_plane)) return false;
+
+        local total_capex = (GSAirport.GetPrice(airport_type) * 2) + (GSEngine.GetPrice(best_plane) * 2) + 85000;
+        local speed = GSEngine.GetMaxSpeed(best_plane);
+        local cap = GSEngine.GetCapacity(best_plane);
+        local transit_days = (dist * 20) / (speed > 0 ? speed : 200);
+        if (transit_days < 4) transit_days = 4;
+
+        local annual_net = (((GSCargo.GetCargoIncome(pass_cargo, dist, transit_days) * 1.5 * cap * 0.85) * (365.0 / (transit_days * 2.2))) - GSEngine.GetRunningCost(best_plane)) * 2;
+        if (annual_net <= 0 || (total_capex / annual_net) > max_payback) return false;
+
+        local res_w = this.TARGET_AP_WIDTH; local res_h = this.TARGET_AP_HEIGHT;
+        local rad = GSAirport.GetAirportCoverageRadius(airport_type);
+        local site_a = this.FindFlatAirportSite(town_a, res_w, res_h, rad);
+        local site_b = this.FindFlatAirportSite(town_b, res_w, res_h, rad);
+        if (!GSMap.IsValidTile(site_a) || !GSMap.IsValidTile(site_b)) return false;
+        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return false;
+        if (!this.ImproveTownRatingWithTrees(town_a) || !this.ImproveTownRatingWithTrees(town_b)) return false;
+
+        if (!GSAirport.BuildAirport(site_a, airport_type, GSStation.STATION_NEW)) return false;
+        if (!GSAirport.BuildAirport(site_b, airport_type, GSStation.STATION_NEW)) { GSAirport.RemoveAirport(site_a); return false; }
+
+        if (airport_type != GSAirport.AT_INTERCON) { this.ReserveAirportLand(site_a, res_w, res_h); this.ReserveAirportLand(site_b, res_w, res_h); }
+
+        local hangar_a = GSAirport.GetHangarOfAirport(site_a);
+        local p1 = GSVehicle.BuildVehicle(hangar_a, best_plane);
+        if (GSVehicle.IsValidVehicle(p1)) {
+            GSOrder.AppendOrder(p1, site_a, GSOrder.OF_NONE);
+            GSOrder.AppendOrder(p1, site_b, GSOrder.OF_NONE);
+            GSVehicle.StartStopVehicle(p1);
+            local p2 = GSVehicle.CloneVehicle(hangar_a, p1, true);
+            if (GSVehicle.IsValidVehicle(p2)) GSVehicle.StartStopVehicle(p2);
+            this.SendROIAdvisoryNews("[SUBSIDY HUNTER] Claimed Air Subsidy: " + GSTown.GetName(town_a) + " <-> " + GSTown.GetName(town_b), pass_cargo, site_a);
+            if (this.HasVehicleSlot(GSVehicle.VT_ROAD, 2)) {
+                this.BuildAirportFeederLoop(town_a, site_a, res_w, res_h, pass_cargo);
+                this.BuildAirportFeederLoop(town_b, site_b, res_w, res_h, pass_cargo);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    function FindClosestDepot(tile, v_type) {
+        local best_depot = -1;
+        local best_dist = 999999;
+        foreach (d_tile, _ in GSDepotList(v_type)) {
+            local dist = GSTile.GetDistanceManhattanToTile(tile, d_tile);
+            if (dist < best_dist) { best_dist = dist; best_depot = d_tile; }
+        }
+        return best_depot;
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
