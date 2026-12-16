@@ -8,6 +8,7 @@
     upgrade_cooldown = {};
     service_cooldown = {};
     mail_town_cooldown = {};
+    mail_rebuilt_tier = {};
     last_build_tick = 0;
     expand_phase = 0;
     focus_town = -1;
@@ -50,6 +51,7 @@
     upgrade_cooldown = {};
     service_cooldown = {};
     mail_town_cooldown = {};
+    mail_rebuilt_tier = {};
         this.rebuilding_towns = {};
         this.ScanCompetitors();
         this.ProtectAllExistingStations();
@@ -280,6 +282,7 @@
     upgrade_cooldown = {};
     service_cooldown = {};
     mail_town_cooldown = {};
+    mail_rebuilt_tier = {};
         this.rebuilding_towns = {};
         this.ScanCompetitors();
         this.ProtectAllExistingStations();
@@ -569,12 +572,22 @@
         return best_w;
     }
 
-    // Scales station allowance by +2 stations per 5,000 residents up to 40 stops for 1,000,000-pop megacities
+    // Scales bus stop allowance by +1 stop per 1,000 residents (up to 40 stops)
     function GetTownStationCap(town_id) {
-        if (!GSTown.IsValidTown(town_id)) return 4;
+        if (!GSTown.IsValidTown(town_id)) return 2;
         local pop = GSTown.GetPopulation(town_id);
-        local cap = 4 + ((pop / 5000) * 2);
+        local cap = 2 + (pop / 1000);
+        if (cap < 2) cap = 2;
         return (cap > 40) ? 40 : cap;
+    }
+
+    // Scales mail truck stop allowance by +1 stop per 1,000 residents (up to 30 stops)
+    function GetTownMailStationCap(town_id) {
+        if (!GSTown.IsValidTown(town_id)) return 2;
+        local pop = GSTown.GetPopulation(town_id);
+        local cap = 2 + (pop / 1000);
+        if (cap < 2) cap = 2;
+        return (cap > 30) ? 30 : cap;
     }
 
     function CountOurStationsInTown(town_id) {
@@ -827,32 +840,53 @@
 
     last_mail_scan_tick = 0;
 
-    // Finds straight downtown road tiles with active Mail acceptance (>= 8/8) or Mail production (>= 1)
+    function IsValidMailBayTile(t, town_id, mail_cargo) {
+        if (!GSMap.IsValidTile(t) || this.blocked_tiles.rawin(t) || !GSRoad.IsRoadTile(t) || GSTile.IsStationTile(t)) return false;
+        if (this.CountConnectedRoadNeighbors(t) > 2 || !this.EnsureTileFlat(t)) return false;
+        if (GSTile.GetClosestTown(t) != town_id) return false;
+
+        local acc = GSTile.GetCargoAcceptance(t, mail_cargo, 1, 1, 3);
+        local prod = GSTile.GetCargoProduction(t, mail_cargo, 1, 1, 3);
+        if (acc < 4 && prod < 1) return false;
+
+        // Keep outside existing truck stop 3x3 catchment squares (Manhattan distance >= 4)
+        foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
+            if (GSTile.GetDistanceManhattanToTile(t, GSStation.GetLocation(st_id)) < 4) return false;
+        }
+        return true;
+    }
+
+    // Prioritizes straight road tiles immediately next to Bus Stops in town_id, falling back to downtown streets
     function FindDowntownMailSpot(town_id, mail_cargo) {
+        local offsets = [[1,0], [-1,0], [0,1], [0,-1], [2,0], [-2,0], [0,2], [0,-2]];
+
+        // 1. Place Mail Truck bays right next to existing Bus Stops whenever possible
+        foreach (bst_id, _ in GSStationList(GSStation.STATION_BUS_STOP)) {
+            local b_tile = GSStation.GetLocation(bst_id);
+            if (GSTile.GetClosestTown(b_tile) != town_id) continue;
+            local bx = GSMap.GetTileX(b_tile);
+            local by = GSMap.GetTileY(b_tile);
+
+            foreach (off in offsets) {
+                local cand = GSMap.GetTileIndex(bx + off[0], by + off[1]);
+                if (this.IsValidMailBayTile(cand, town_id, mail_cargo)) {
+                    return cand;
+                }
+            }
+        }
+
+        // 2. Fallback: scan outward from town center for any straight flat road tile with Mail demand
         local center = GSTown.GetLocation(town_id);
         local cx = GSMap.GetTileX(center);
         local cy = GSMap.GetTileY(center);
+        local max_r = 12 + (GSTown.GetPopulation(town_id) / 1000);
+        if (max_r > 36) max_r = 36;
 
-        for (local r = 1; r <= 16; r++) {
+        for (local r = 1; r <= max_r; r++) {
             for (local dx = -r; dx <= r; dx++) {
                 for (local dy = -r; dy <= r; dy++) {
                     local t = GSMap.GetTileIndex(cx + dx, cy + dy);
-                    if (!GSMap.IsValidTile(t) || this.blocked_tiles.rawin(t) || !GSRoad.IsRoadTile(t) || GSTile.IsStationTile(t)) continue;
-                    if (this.CountConnectedRoadNeighbors(t) > 2 || !this.EnsureTileFlat(t)) continue;
-                    if (GSTile.GetClosestTown(t) != town_id) continue;
-
-                    local acc = GSTile.GetCargoAcceptance(t, mail_cargo, 1, 1, 3);
-                    local prod = GSTile.GetCargoProduction(t, mail_cargo, 1, 1, 3);
-                    if (acc < 8 && prod < 2) continue;
-
-                    local too_close = false;
-                    foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
-                        if (GSTile.GetDistanceManhattanToTile(t, GSStation.GetLocation(st_id)) < 4) {
-                            too_close = true;
-                            break;
-                        }
-                    }
-                    if (!too_close) return t;
+                    if (this.IsValidMailBayTile(t, town_id, mail_cargo)) return t;
                 }
             }
         }
@@ -890,27 +924,12 @@
         return best_e;
     }
 
-    function ExpandCityMailNetwork(town_id, min_cash) {
-        if (!GSTown.IsValidTown(town_id) || GSTown.GetPopulation(town_id) < 1500) return false;
-        local now = GSController.GetTick();
-        if (this.mail_town_cooldown.rawin(town_id) && (now - this.mail_town_cooldown[town_id]) < 3000) return false;
-        this.mail_town_cooldown[town_id] <- now;
-
-        local mail_cargo = this.GetMailCargoID();
-        if (!GSCargo.IsValidCargo(mail_cargo)) return false;
-
-        local best_mail_truck = this.FindBestMailTruck(mail_cargo);
-        if (!GSEngine.IsValidEngine(best_mail_truck)) {
-            GSLog.Info("Diag: No buildable Mail-capable road vehicle unlocked yet.");
-            return false;
-        }
-
-        // Collect all existing truck stops inside this city (excluding industry freight stops)
+    function GetTownMailStopTiles(town_id, mail_cargo) {
         local mail_stops = [];
         foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
             local st_tile = GSStation.GetLocation(st_id);
             if (GSTile.GetClosestTown(st_tile) != town_id) continue;
-            // Skip industry loading bays (check if any non-mail cargo is waiting)
+
             local is_freight = false;
             foreach (cid, _ in GSCargoList()) {
                 if (cid != mail_cargo && !GSCargo.HasCargoClass(cid, GSCargo.CC_PASSENGERS) && GSStation.GetCargoWaiting(st_id, cid) > 0) {
@@ -920,11 +939,102 @@
             }
             if (!is_freight) mail_stops.append(st_tile);
         }
+        return mail_stops;
+    }
 
-        local target_mail_stops = 2 + (GSTown.GetPopulation(town_id) / 8000);
-        if (target_mail_stops > 5) target_mail_stops = 5;
+    // Iteratively removes one random Mail Truck bay from any pair inside each other's 3x3 catchment square
+    function PruneOverlappingMailPairsRandomly(town_id, mail_cargo) {
+        local deleted = 0;
+        while (true) {
+            local town_mail_sts = [];
+            foreach (st_id, _ in GSStationList(GSStation.STATION_TRUCK_STOP)) {
+                local st_tile = GSStation.GetLocation(st_id);
+                if (GSTile.GetClosestTown(st_tile) != town_id) continue;
+                town_mail_sts.append(st_id);
+            }
 
-        // Build missing downtown Mail stops using available cash (no £500k reserve loan required for cheap stops)
+            local overlap_pairs = [];
+            for (local i = 0; i < town_mail_sts.len(); i++) {
+                for (local j = i + 1; j < town_mail_sts.len(); j++) {
+                    local ta = GSStation.GetLocation(town_mail_sts[i]);
+                    local tb = GSStation.GetLocation(town_mail_sts[j]);
+                    local dx = abs(GSMap.GetTileX(ta) - GSMap.GetTileX(tb));
+                    local dy = abs(GSMap.GetTileY(ta) - GSMap.GetTileY(tb));
+                    if (dx <= 3 && dy <= 3) {
+                        overlap_pairs.append([town_mail_sts[i], town_mail_sts[j]]);
+                    }
+                }
+            }
+
+            if (overlap_pairs.len() == 0) break;
+            local chosen_pair = overlap_pairs[GSBase.RandRange(overlap_pairs.len())];
+            local victim_st = chosen_pair[GSBase.RandRange(2)];
+            if (GSRoad.RemoveRoadStation(GSStation.GetLocation(victim_st))) {
+                deleted++;
+            } else {
+                break;
+            }
+        }
+        if (deleted > 0) {
+            GSLog.Info("Pruned " + deleted + " overlapping Mail bay(s) in " + GSTown.GetName(town_id) + ".");
+        }
+    }
+
+    // Assigns a shuffled non-repeating tour across up to 8 reachable Mail bays in town_id
+    function AssignUniqueRandomMailOrders(v_id, town_id, mail_stops) {
+        if (mail_stops.len() < 2) return false;
+        local copy = [];
+        foreach (t in mail_stops) copy.append(t);
+
+        for (local i = copy.len() - 1; i > 0; i--) {
+            local j = GSBase.RandRange(i + 1);
+            local tmp = copy[i];
+            copy[i] = copy[j];
+            copy[j] = tmp;
+        }
+
+        for (local k = GSOrder.GetOrderCount(v_id) - 1; k >= 0; k--) {
+            GSOrder.RemoveOrder(v_id, k);
+        }
+
+        local veh_tile = GSVehicle.GetLocation(v_id);
+        local used = {};
+        local added = 0;
+        for (local idx = 0; idx < copy.len() && added < 8; idx++) {
+            local cand = copy[idx];
+            if (!used.rawin(cand) && this.IsRoadNetworkConnected(veh_tile, cand)) {
+                used[cand] <- true;
+                GSOrder.AppendOrder(v_id, cand, GSOrder.OF_NONE);
+                added++;
+            }
+        }
+        return (added >= 2);
+    }
+
+    function ExpandCityMailNetwork(town_id, min_cash) {
+        if (!GSTown.IsValidTown(town_id) || GSTown.GetPopulation(town_id) < 1000) return false;
+        local now = GSController.GetTick();
+        if (this.mail_town_cooldown.rawin(town_id) && (now - this.mail_town_cooldown[town_id]) < 2000) return false;
+        this.mail_town_cooldown[town_id] <- now;
+
+        local mail_cargo = this.GetMailCargoID();
+        if (!GSCargo.IsValidCargo(mail_cargo)) return false;
+
+        local best_mail_truck = this.FindBestMailTruck(mail_cargo);
+        if (!GSEngine.IsValidEngine(best_mail_truck)) return false;
+
+        // Every +1,000 pop milestone, prune overlapping 3x3 Mail pairs & refresh Mail Truck routes
+        local mail_tier = GSTown.GetPopulation(town_id) / 1000;
+        local needs_tier_refresh = (!this.mail_rebuilt_tier.rawin(town_id) || this.mail_rebuilt_tier[town_id] < mail_tier);
+        if (needs_tier_refresh) {
+            this.mail_rebuilt_tier[town_id] <- mail_tier;
+            this.PruneOverlappingMailPairsRandomly(town_id, mail_cargo);
+        }
+
+        local mail_stops = this.GetTownMailStopTiles(town_id, mail_cargo);
+        local target_mail_stops = this.GetTownMailStationCap(town_id);
+
+        // Build missing Mail bays (+1 per 1,000 pop), preferring tiles right next to Bus Stops
         if (mail_stops.len() < target_mail_stops) {
             if (GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) >= 8000 || this.EnsureOperatingProfitFunds(min_cash, 6000, true)) {
                 GSRoad.SetCurrentRoadType(GSRoad.ROADTYPE_ROAD);
@@ -946,11 +1056,11 @@
 
         if (mail_stops.len() < 2) return false;
 
-        // Count existing Mail Trucks by their assigned Orders or "Mail: <City>" group (never by moving GPS position!)
+        // Collect existing Mail Trucks for this city & reassign non-repeating shuffled orders on 1k milestones
         local target_mgroup = "Mail: " + GSTown.GetName(town_id);
         if (target_mgroup.len() > 30) target_mgroup = target_mgroup.slice(0, 30);
 
-        local existing_mail_vehs = 0;
+        local city_mail_trucks = [];
         foreach (v_id, _ in GSVehicleList()) {
             if (GSVehicle.GetVehicleType(v_id) != GSVehicle.VT_ROAD) continue;
             if (this.GetPrimaryCargo(v_id) != mail_cargo) continue;
@@ -959,18 +1069,24 @@
             local in_mgroup = (gid != GSGroup.GROUP_DEFAULT && GSGroup.IsValidGroup(gid) && GSGroup.GetName(gid) == target_mgroup);
             local has_town_order = (GSOrder.GetOrderCount(v_id) > 0 && GSOrder.IsGotoStationOrder(v_id, 0) && GSTile.GetClosestTown(GSOrder.GetOrderDestination(v_id, 0)) == town_id);
 
-            if (in_mgroup || has_town_order) existing_mail_vehs++;
+            if (in_mgroup || has_town_order) {
+                city_mail_trucks.append(v_id);
+                if (needs_tier_refresh) {
+                    this.AssignUniqueRandomMailOrders(v_id, town_id, mail_stops);
+                    this.EnsureVehicleRunning(v_id);
+                }
+            }
         }
 
-        local desired_trucks = (mail_stops.len() > 3) ? 3 : mail_stops.len();
-        if (existing_mail_vehs >= desired_trucks) return false;
+        // Scale Mail Trucks up to 1 per Mail bay (matching bus stop scaling)
+        local desired_trucks = mail_stops.len();
+        if (city_mail_trucks.len() >= desired_trucks) return false;
         if (!this.HasVehicleSlot(GSVehicle.VT_ROAD, 1)) return false;
 
-        local to_buy = desired_trucks - existing_mail_vehs;
+        local to_buy = desired_trucks - city_mail_trucks.len();
         local truck_price = GSEngine.GetPrice(best_mail_truck);
         local total_cost = (truck_price * to_buy) + 4000;
 
-        // Fund Mail Trucks directly from working cash (>= total_cost + 5k) OR via ROI loan
         if (GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) < (total_cost + 3000) && GSCompany.GetBankBalance(GSCompany.COMPANY_FIRST) > -500000) {
             if (!this.EnsureOperatingProfitFunds(min_cash, total_cost, true)) {
                 to_buy = 2;
@@ -981,7 +1097,6 @@
             }
         }
 
-        // 1. Reuse any existing road depot in this city connected to the mail stops (no downtown demolition needed)
         local depot = -1;
         foreach (d_tile, _ in GSDepotList(GSVehicle.VT_ROAD)) {
             local d_front = GSRoad.GetRoadDepotFrontTile(d_tile);
@@ -992,47 +1107,34 @@
                 }
             }
         }
-        // 2. Otherwise build a new depot near any of the mail stops
         if (!GSMap.IsValidTile(depot)) {
             for (local s_idx = 0; s_idx < mail_stops.len(); s_idx++) {
                 depot = this.BuildDepotNear(mail_stops[s_idx]);
                 if (GSMap.IsValidTile(depot)) break;
             }
         }
-        if (!GSMap.IsValidTile(depot)) {
-            GSLog.Info("Diag: Mail skipped in " + GSTown.GetName(town_id) + " (no connected road depot found).");
-            return false;
-        }
+        if (!GSMap.IsValidTile(depot)) return false;
 
         local bought = 0;
         for (local k = 0; k < to_buy; k++) {
             local mt = GSVehicle.BuildVehicleWithRefit(depot, best_mail_truck, mail_cargo);
             if (!GSVehicle.IsValidVehicle(mt)) {
-                GSLog.Info("Diag: Mail BuildVehicleWithRefit failed (" + GSError.GetLastErrorString() + ") in " + GSTown.GetName(town_id));
-                this.mail_town_cooldown[town_id] <- GSController.GetTick() + 12000;
+                this.mail_town_cooldown[town_id] <- GSController.GetTick() + 10000;
                 break;
             }
-            foreach (m_tile in mail_stops) {
-                if (this.IsRoadNetworkConnected(GSRoad.GetRoadDepotFrontTile(depot), m_tile)) {
-                    GSOrder.AppendOrder(mt, m_tile, GSOrder.OF_NONE);
-                }
-            }
-            if (GSOrder.GetOrderCount(mt) >= 2) {
+            if (this.AssignUniqueRandomMailOrders(mt, town_id, mail_stops)) {
                 this.EnsureVehicleRunning(mt);
                 bought++;
             } else {
                 this.selling_vehicles[mt] <- true;
                 GSVehicle.SellVehicle(mt);
-                this.mail_town_cooldown[town_id] <- GSController.GetTick() + 12000;
+                this.mail_town_cooldown[town_id] <- GSController.GetTick() + 10000;
                 break;
             }
         }
         if (bought > 0) {
             this.OrganizeVehiclesIntoGroups();
-        }
-
-        if (bought > 0) {
-            GSLog.Info("Bought " + bought + " Mail Truck(s) in " + GSTown.GetName(town_id) + " across " + mail_stops.len() + " mail stops!");
+            GSLog.Info("Bought " + bought + " Mail Truck(s) in " + GSTown.GetName(town_id) + " (" + mail_stops.len() + " mail bays, +1/1k scaling)!");
             return true;
         }
         return false;
@@ -1071,7 +1173,7 @@
         if (this.focus_town == -1) return;
         this.ExpandCityMailNetwork(this.focus_town, min_cash);
 
-        local pop_tier = GSTown.GetPopulation(this.focus_town) / 5000;
+        local pop_tier = GSTown.GetPopulation(this.focus_town) / 1000;
         if (!this.rebuilt_pop_tier.rawin(this.focus_town) || this.rebuilt_pop_tier[this.focus_town] < pop_tier) {
             this.rebuilt_pop_tier[this.focus_town] <- pop_tier;
             this.DoubleDownCityNetwork(this.focus_town, min_cash);
@@ -2860,6 +2962,8 @@
         return best_depot;
     }
 }
+
+
 
 
 
