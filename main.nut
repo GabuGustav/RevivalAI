@@ -122,6 +122,11 @@
 
                 if ((GSController.GetTick() - this.last_build_tick) > interval_ticks) {
                     this.last_build_tick = GSController.GetTick();
+                    if ((can_bus || can_cargo || can_air) && this.HuntSubsidies(min_cash, max_payback, can_bus, can_cargo, can_air)) {
+                        this.RepayUnusedLoanCash(min_cash);
+                        this.Sleep(150);
+                        continue;
+                    }
                     for (local attempt = 0; attempt < 3; attempt++) {
                         local phase = (this.expand_phase + attempt) % 3;
                         if (phase == 0 && can_air) {
@@ -2597,9 +2602,10 @@
             GSVehicle.RefitVehicle(t1, target_cargo);
             GSOrder.AppendOrder(t1, spot_a, GSOrder.OF_FULL_LOAD_ANY);
             GSOrder.AppendOrder(t1, spot_b, GSOrder.OF_UNLOAD);
-            GSVehicle.StartStopVehicle(t1);
+            if (GSOrder.GetOrderCount(t1) < 2) { GSVehicle.SellVehicle(t1); return false; }
+            this.EnsureVehicleRunning(t1);
             local t2 = GSVehicle.CloneVehicle(depot_tile, t1, true);
-            if (GSVehicle.IsValidVehicle(t2)) GSVehicle.StartStopVehicle(t2);
+            if (GSVehicle.IsValidVehicle(t2)) this.EnsureVehicleRunning(t2);
         }
     }
 
@@ -2907,9 +2913,10 @@
             GSVehicle.RefitVehicle(v1, cargo_id);
             GSOrder.AppendOrder(v1, stop_a, GSOrder.OF_NONE);
             GSOrder.AppendOrder(v1, stop_b, GSOrder.OF_NONE);
-            GSVehicle.StartStopVehicle(v1);
+            if (GSOrder.GetOrderCount(v1) < 2) { GSVehicle.SellVehicle(v1); return false; }
+            this.EnsureVehicleRunning(v1);
             local v2 = GSVehicle.CloneVehicle(depot_tile, v1, true);
-            if (GSVehicle.IsValidVehicle(v2)) GSVehicle.StartStopVehicle(v2);
+            if (GSVehicle.IsValidVehicle(v2)) this.EnsureVehicleRunning(v2);
             this.SendROIAdvisoryNews("[SUBSIDY HUNTER] Claimed " + GSCargo.GetCargoLabel(cargo_id) + " subsidy: " + GSTown.GetName(town_a) + " <-> " + GSTown.GetName(town_b), cargo_id, stop_a);
             return true;
         }
@@ -2951,9 +2958,10 @@
             GSVehicle.RefitVehicle(t1, target_cargo);
             GSOrder.AppendOrder(t1, spot_a, GSOrder.OF_FULL_LOAD_ANY);
             GSOrder.AppendOrder(t1, spot_b, GSOrder.OF_UNLOAD);
-            GSVehicle.StartStopVehicle(t1);
+            if (GSOrder.GetOrderCount(t1) < 2) { GSVehicle.SellVehicle(t1); return false; }
+            this.EnsureVehicleRunning(t1);
             local t2 = GSVehicle.CloneVehicle(depot_tile, t1, true);
-            if (GSVehicle.IsValidVehicle(t2)) GSVehicle.StartStopVehicle(t2);
+            if (GSVehicle.IsValidVehicle(t2)) this.EnsureVehicleRunning(t2);
             this.SendROIAdvisoryNews("[SUBSIDY HUNTER] Claimed " + GSCargo.GetCargoLabel(target_cargo) + " subsidy: " + GSIndustry.GetName(src_ind) + " -> " + GSIndustry.GetName(dst_ind), target_cargo, spot_a);
             return true;
         }
@@ -3018,6 +3026,7 @@
         return best_depot;
     }
 }
+
 
 
 
