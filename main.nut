@@ -60,7 +60,7 @@
     }
 
     function Start() {
-        GSLog.Info("Smart Idle Dominance Manager (v82 - ROI-Ranked Broad-Range Subsidy Hunter) active.");
+        GSLog.Info("Smart Idle Dominance Manager (v83 - Terraforming-Enabled Air Subsidy Builder) active.");
         this.selling_vehicles = {};
     upgrade_cooldown = {};
     service_cooldown = {};
@@ -3054,6 +3054,7 @@
         return best_depot;
     }
 }
+
 
 
 
