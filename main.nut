@@ -1145,6 +1145,15 @@ class IdleBot extends GSController {
         }
     }
 
+    function BuildRailChecked(from, tile, to, label) {
+        if (!GSRail.BuildRail(from, tile, to)) {
+            this.last_rail_fail_reason = label + " failed [" + GSError.GetLastErrorString() + "]";
+            GSLog.Error("[RAIL TERMINAL] " + this.last_rail_fail_reason);
+            return false;
+        }
+        return true;
+    }
+
     // Builds the depot throat into an existing/planned return-loop tile.
     // The loop's straight track is added separately; this creates the depot's
     // branch connection on the shared front tile.
@@ -1278,18 +1287,18 @@ class IdleBot extends GSController {
         if (!this.BuildRailDepotLoopBranch(depot_a, depot_a_front, depot_a_loop_next, "West terminal north")) return;
 
         // West entry fan (ax - 1) splitting North loop (ax - 2, ay) into Platform 0 & Platform 1
-        GSRail.BuildRail(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), st_a);
-        GSRail.BuildRail(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), GSMap.GetTileIndex(ax - 1, ay + 1));
-        GSRail.BuildRail(GSMap.GetTileIndex(ax - 1, ay), GSMap.GetTileIndex(ax - 1, ay + 1), GSMap.GetTileIndex(ax, ay + 1));
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), st_a, "West terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), GSMap.GetTileIndex(ax - 1, ay + 1), "West terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax - 1, ay), GSMap.GetTileIndex(ax - 1, ay + 1), GSMap.GetTileIndex(ax, ay + 1), "West terminal track")) return;
         GSRail.BuildSignal(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), GSRail.SIGNALTYPE_PBS_ONEWAY);
 
         // East exit fan (ax + 7) merging Platform 0 & Platform 1 onto Up mainline (ax + 8, ay)
-        GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay));
-        GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay + 1), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 7, ay));
-        GSRail.BuildRail(GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay));
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax + 6, ay), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay), "West terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax + 6, ay + 1), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 7, ay), "West terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay), "West terminal track")) return;
 
         // North return loop (ay - 1) from Down mainline (ax + 8, ay + 1) -> West entry (ax - 2, ay)
-        GSRail.BuildRail(GSMap.GetTileIndex(ax + 8, ay + 1), GSMap.GetTileIndex(ax + 9, ay + 1), GSMap.GetTileIndex(ax + 9, ay));
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(ax + 8, ay + 1), GSMap.GetTileIndex(ax + 9, ay + 1), GSMap.GetTileIndex(ax + 9, ay), "West terminal track")) return;
         if (!this.BuildSignaledPolylineTrack(
             GSMap.GetTileIndex(ax + 9, ay + 1),
             [GSMap.GetTileIndex(ax + 9, ay), GSMap.GetTileIndex(ax + 9, ay - 1), GSMap.GetTileIndex(ax - 2, ay - 1), GSMap.GetTileIndex(ax - 2, ay)],
@@ -1308,15 +1317,15 @@ class IdleBot extends GSController {
         if (!this.BuildRailDepotLoopBranch(depot_b, depot_b_front, depot_b_loop_next, "East terminal south")) return;
 
         // West entry fan (bx - 1) splitting arriving Up mainline (bx - 2, by) into Platform 0 & Platform 1 (zero crossing!)
-        GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), st_b);
-        GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1));
-        GSRail.BuildRail(GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1), GSMap.GetTileIndex(bx, by + 1));
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), st_b, "East terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1), "East terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1), GSMap.GetTileIndex(bx, by + 1), "East terminal track")) return;
         GSRail.BuildSignal(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), GSRail.SIGNALTYPE_PBS_ONEWAY);
 
         // East exit fan (bx + 7) merging Platform 0 & Platform 1 -> South-East return loop (by + 2) -> Down mainline (bx - 1, by + 1)
-        GSRail.BuildRail(GSMap.GetTileIndex(bx + 6, by), GSMap.GetTileIndex(bx + 7, by), GSMap.GetTileIndex(bx + 7, by + 1));
-        GSRail.BuildRail(GSMap.GetTileIndex(bx + 6, by + 1), GSMap.GetTileIndex(bx + 7, by + 1), GSMap.GetTileIndex(bx + 8, by + 1));
-        GSRail.BuildRail(GSMap.GetTileIndex(bx + 7, by), GSMap.GetTileIndex(bx + 7, by + 1), GSMap.GetTileIndex(bx + 8, by + 1));
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(bx + 6, by), GSMap.GetTileIndex(bx + 7, by), GSMap.GetTileIndex(bx + 7, by + 1), "East terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(bx + 6, by + 1), GSMap.GetTileIndex(bx + 7, by + 1), GSMap.GetTileIndex(bx + 8, by + 1), "East terminal track")) return;
+        if (!this.BuildRailChecked(GSMap.GetTileIndex(bx + 7, by), GSMap.GetTileIndex(bx + 7, by + 1), GSMap.GetTileIndex(bx + 8, by + 1), "East terminal track")) return;
         if (!this.BuildSignaledPolylineTrack(
             GSMap.GetTileIndex(bx + 7, by + 1),
             [GSMap.GetTileIndex(bx + 8, by + 1), GSMap.GetTileIndex(bx + 8, by + 2), GSMap.GetTileIndex(bx - 1, by + 2), GSMap.GetTileIndex(bx - 1, by + 1)],
@@ -1329,8 +1338,14 @@ class IdleBot extends GSController {
         if (!this.VerifyRailDepotLoopJunction(depot_b, depot_b_front, depot_b_loop_next, GSMap.GetTileIndex(bx + 4, by + 2), "East terminal south")) return;
 
         // Execute the pre-verified twin mainline in live mode
-        this.BuildSignaledPolylineTrack(rail_plan.up_prev, rail_plan.up_wps, rail_plan.up_next, true);
-        this.BuildSignaledPolylineTrack(rail_plan.down_prev, rail_plan.down_wps, rail_plan.down_next, false);
+        if (!this.BuildSignaledPolylineTrack(rail_plan.up_prev, rail_plan.up_wps, rail_plan.up_next, true)) {
+            GSLog.Error("[RAIL TERMINAL] Up mainline failed: " + this.last_rail_fail_reason);
+            return;
+        }
+        if (!this.BuildSignaledPolylineTrack(rail_plan.down_prev, rail_plan.down_wps, rail_plan.down_next, false)) {
+            GSLog.Error("[RAIL TERMINAL] Down mainline failed: " + this.last_rail_fail_reason);
+            return;
+        }
 
         local t1 = GSVehicle.BuildVehicle(depot_a, loco);
         if (GSVehicle.IsValidVehicle(t1)) {
