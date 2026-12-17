@@ -812,6 +812,8 @@ class IdleBot extends GSController {
 
                         local head_min = GSTile.GetMinHeight(prev);
                         local head_max = GSTile.GetMaxHeight(prev);
+                        // If prev is a sloped shore bank (head_min != head_max), bridge deck sits at head_max; match flat target at head_max
+                        if (head_min != head_max) head_min = head_max;
 
                         // In GSTestMode(), terraforming does not mutate map heights for subsequent calls;
                         // scan spans 2..32 for a dry bank tile that naturally matches prev's exact elevation!
@@ -839,7 +841,8 @@ class IdleBot extends GSController {
                         }
 
                         if (!solved) {
-                            fail_why = "Bridge from (" + sx + "," + sy + ") failed: " + GSError.GetLastErrorString();
+                            local err_s = GSError.GetLastErrorString();
+                            fail_why = "Bridge from (" + sx + "," + sy + ") h=" + head_min + "-" + head_max + " failed [" + err_s + "]";
                             if (had_prev_rail && GSMap.IsValidTile(prev_prev)) GSRail.BuildRail(prev_prev, prev, cur);
                         }
                     }
@@ -900,7 +903,7 @@ class IdleBot extends GSController {
         local head = 0;
         local dirs = [[step, 0], [-step, 0], [0, step], [0, -step]];
 
-        while (head < queue.len() && head < 5500) {
+        while (head < queue.len() && head < 18000) {
             local cur = queue[head++];
             local cx = GSMap.GetTileX(cur);
             local cy = GSMap.GetTileY(cur);
@@ -918,7 +921,7 @@ class IdleBot extends GSController {
                 local nx = cx + d[0]; local ny = cy + d[1];
                 local nxt = GSMap.GetTileIndex(nx, ny);
                 if (!GSMap.IsValidTile(nxt) || came_from.rawin(nxt)) continue;
-                if ((abs(nx - gx) + abs(ny - gy)) > (max_d + 60)) continue;
+                if ((abs(nx - gx) + abs(ny - gy)) > (max_d + 130)) continue;
                 if (GSTile.IsWaterTile(nxt) || !GSTile.IsBuildable(nxt)) continue;
                 if (abs(GSTile.GetMaxHeight(nxt) - cur_h) > 2) continue;
 

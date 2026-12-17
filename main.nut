@@ -678,7 +678,7 @@ class IdleBot extends GSController {
     function TownHasOurTrainStation(town_id) {
         local t_tile = GSTown.GetLocation(town_id);
         foreach (st_id, _ in GSStationList(GSStation.STATION_TRAIN)) {
-            if (GSTile.GetDistanceManhattanToTile(t_tile, GSStation.GetLocation(st_id)) <= 22) return true;
+            if (GSTile.GetDistanceManhattanToTile(t_tile, GSStation.GetLocation(st_id)) <= 48) return true;
         }
         return false;
     }
@@ -699,8 +699,8 @@ class IdleBot extends GSController {
                     if (!GSMap.IsValidTile(tl)) continue;
 
                     local ok = true;
-                    for (local ix = 0; ix < 11 && ok; ix++) {
-                        for (local iy = 0; iy < 6; iy++) {
+                    for (local ix = 0; ix < 14 && ok; ix++) {
+                        for (local iy = 0; iy < 8; iy++) {
                             local t = GSMap.GetTileIndex(GSMap.GetTileX(tl) + ix, GSMap.GetTileY(tl) + iy);
                             if (!GSMap.IsValidTile(t) || GSTile.IsWaterTile(t) || !GSTile.IsBuildable(t) || GSTile.GetSlope(t) != GSTile.SLOPE_FLAT) {
                                 ok = false; break;
@@ -709,7 +709,7 @@ class IdleBot extends GSController {
                     }
                     if (!ok) continue;
 
-                    local catch_val = GSCargo.IsValidCargo(pass_cargo) ? GSTile.GetCargoAcceptance(tl, pass_cargo, 11, 6, 4) : 6;
+                    local catch_val = GSCargo.IsValidCargo(pass_cargo) ? GSTile.GetCargoAcceptance(tl, pass_cargo, 14, 8, 4) : 6;
                     local score = (catch_val * 20) - r;
                     if (score > best_score) { best_score = score; best_tile = tl; }
                 }
@@ -791,6 +791,10 @@ class IdleBot extends GSController {
                 local cur = GSMap.GetTileIndex(cx, cy);
                 local nxt = GSMap.GetTileIndex(cx + dx, cy + dy);
                 if (!GSMap.IsValidTile(cur) || !GSMap.IsValidTile(nxt)) return false;
+                if (prev == nxt || GSTile.GetDistanceManhattanToTile(prev, cur) != 1) {
+                    this.last_rail_fail_reason = "Invalid turn geometry at (" + cx + "," + cy + ")";
+                    return false;
+                }
 
                 if (!GSRail.BuildRail(prev, cur, nxt)) {
                     // 1. Grade cur & nxt to match prev's height (or raise shallow coast tile)
@@ -812,6 +816,8 @@ class IdleBot extends GSController {
 
                         local head_min = GSTile.GetMinHeight(prev);
                         local head_max = GSTile.GetMaxHeight(prev);
+                        // If prev is a sloped shore bank (head_min != head_max), bridge deck sits at head_max; match flat target at head_max
+                        if (head_min != head_max) head_min = head_max;
                         // If prev is a sloped shore bank (head_min != head_max), bridge deck sits at head_max; match flat target at head_max
                         if (head_min != head_max) head_min = head_max;
 
@@ -847,8 +853,8 @@ class IdleBot extends GSController {
                         }
                     }
 
-                    // 3. Try Tunnel through steep dry mountain ridge (never on water)
-                    if (!solved && !GSTile.IsWaterTile(cur) && GSTunnel.BuildTunnel(GSVehicle.VT_RAIL, cur)) {
+                    // 3. Try Tunnel under obstacle/road/ridge (starting from prev if cur is flat road, or cur if sloped ridge)
+                    if (!solved && !GSTile.IsWaterTile(cur) && (GSTunnel.BuildTunnel(GSVehicle.VT_RAIL, cur) || GSTunnel.BuildTunnel(GSVehicle.VT_RAIL, prev))) {
                         local t_end = GSTunnel.GetOtherTunnelEnd(cur);
                         if (GSMap.IsValidTile(t_end)) {
                             local tx = GSMap.GetTileX(t_end); local ty = GSMap.GetTileY(t_end);
@@ -880,6 +886,10 @@ class IdleBot extends GSController {
 
         // Connect final waypoint tile directly into exit_next_tile (the destination throat)
         local last_wp = waypoints[waypoints.len() - 1];
+        if (prev == exit_next_tile || GSTile.GetDistanceManhattanToTile(prev, last_wp) != 1) {
+            this.last_rail_fail_reason = "Throat U-turn at (" + GSMap.GetTileX(last_wp) + "," + GSMap.GetTileY(last_wp) + ")";
+            return false;
+        }
         if (!GSRail.BuildRail(prev, last_wp, exit_next_tile)) {
             GSTile.LevelTiles(last_wp, last_wp);
             if (!GSRail.BuildRail(prev, last_wp, exit_next_tile)) {
@@ -890,53 +900,119 @@ class IdleBot extends GSController {
         return true;
     }
 
-    function FindContourRailWaypoints(start_t, goal_t) {
+    // Verified A* rail router: tests GSRail.BuildRail(prev, cur, nxt) directly in GSTestMode() at every step
+    function FindContourRailWaypoints(start_t, goal_t, forbidden_set = null, entry_prev = -1) {
         local sx = GSMap.GetTileX(start_t); local sy = GSMap.GetTileY(start_t);
         local gx = GSMap.GetTileX(goal_t);  local gy = GSMap.GetTileY(goal_t);
         local max_d = GSTile.GetDistanceManhattanToTile(start_t, goal_t);
-        if (max_d > 240) return null;
+        if (max_d > 260) return null;
 
-        local step = 2;
-        local queue = [start_t];
+        local test = GSTestMode();
+        local open = [{ t = start_t, p = entry_prev, f = max_d }];
         local came_from = {};
+        local g_score = {};
         came_from[start_t] <- -1;
-        local head = 0;
-        local dirs = [[step, 0], [-step, 0], [0, step], [0, -step]];
+        g_score[start_t] <- 0;
 
-        while (head < queue.len() && head < 18000) {
-            local cur = queue[head++];
+        local dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+        local expanded = 0;
+
+        while (open.len() > 0 && expanded < 5000) {
+            expanded++;
+            local best_i = 0;
+            for (local i = 1; i < open.len(); i++) {
+                if (open[i].f < open[best_i].f) best_i = i;
+            }
+            local cur_node = open[best_i];
+            open.remove(best_i);
+
+            local cur = cur_node.t;
+            local prv = cur_node.p;
             local cx = GSMap.GetTileX(cur);
             local cy = GSMap.GetTileY(cur);
 
-            if (abs(cx - gx) <= step && abs(cy - gy) <= step) {
-                local wps = [goal_t];
+            if (cx == gx && cy == gy) {
+                local raw = [];
+                local tile_set = {};
                 local s = cur;
-                while (s != -1) { wps.append(s); s = came_from[s]; }
-                wps.reverse();
-                return wps;
+                while (s != -1) {
+                    raw.append(s);
+                    tile_set[s] <- true;
+                    s = came_from[s];
+                }
+                raw.reverse();
+
+                if (raw.len() < 2) return { wps = raw, tile_set = tile_set };
+                local wps = [raw[0]];
+                for (local i = 1; i < raw.len() - 1; i++) {
+                    local p_prev = raw[i - 1];
+                    local p_cur  = raw[i];
+                    local p_next = raw[i + 1];
+                    local dx1 = GSMap.GetTileX(p_cur) - GSMap.GetTileX(p_prev);
+                    local dy1 = GSMap.GetTileY(p_cur) - GSMap.GetTileY(p_prev);
+                    local dx2 = GSMap.GetTileX(p_next) - GSMap.GetTileX(p_cur);
+                    local dy2 = GSMap.GetTileY(p_next) - GSMap.GetTileY(p_cur);
+                    if (dx1 != dx2 || dy1 != dy2) wps.append(p_cur);
+                }
+                wps.append(raw[raw.len() - 1]);
+                return { wps = wps, tile_set = tile_set };
             }
 
-            local cur_h = GSTile.GetMaxHeight(cur);
+            local cur_g = g_score[cur];
             foreach (d in dirs) {
                 local nx = cx + d[0]; local ny = cy + d[1];
                 local nxt = GSMap.GetTileIndex(nx, ny);
-                if (!GSMap.IsValidTile(nxt) || came_from.rawin(nxt)) continue;
-                if ((abs(nx - gx) + abs(ny - gy)) > (max_d + 130)) continue;
-                if (GSTile.IsWaterTile(nxt) || !GSTile.IsBuildable(nxt)) continue;
-                if (abs(GSTile.GetMaxHeight(nxt) - cur_h) > 2) continue;
+                if (!GSMap.IsValidTile(nxt) || nxt == prv) continue;
+                if (forbidden_set != null && forbidden_set.rawin(nxt)) continue;
 
-                // Ensure intermediate 1-tile midpoint is also buildable land (not water/town building)
-                local mid = GSMap.GetTileIndex(cx + (d[0] / 2), cy + (d[1] / 2));
-                if (!GSMap.IsValidTile(mid) || GSTile.IsWaterTile(mid) || !GSTile.IsBuildable(mid)) continue;
+                local h_dist = abs(nx - gx) + abs(ny - gy);
+                if (h_dist > (max_d + 240)) continue;
 
-                came_from[nxt] <- cur;
-                queue.append(nxt);
+                // Directly verify with OpenTTD's engine whether track (prv -> cur -> nxt) is buildable!
+                if (GSMap.IsValidTile(prv) && !GSRail.BuildRail(prv, cur, nxt)) continue;
+
+                local tentative_g = cur_g + 1;
+                if (!g_score.rawin(nxt) || tentative_g < g_score[nxt]) {
+                    came_from[nxt] <- cur;
+                    g_score[nxt] <- tentative_g;
+                    open.append({ t = nxt, p = cur, f = tentative_g + (h_dist * 2) });
+                }
             }
         }
         return null;
     }
 
-    // Computes properly spaced parallel Down-track waypoints (+1 Y on horizontal legs, +1 X on vertical legs)
+    // Inserts a 45-degree diagonal bevel at every 90-degree corner so express trains never slow down on sharp turns
+    function BevelOrthogonalWaypoints(wps) {
+        if (wps == null || wps.len() < 3) return wps;
+        local out = [wps[0]];
+        for (local i = 1; i < wps.len() - 1; i++) {
+            local prev_pt = out[out.len() - 1];
+            local cur_pt  = wps[i];
+            local next_pt = wps[i + 1];
+
+            local px = GSMap.GetTileX(prev_pt); local py = GSMap.GetTileY(prev_pt);
+            local cx = GSMap.GetTileX(cur_pt);  local cy = GSMap.GetTileY(cur_pt);
+            local nx = GSMap.GetTileX(next_pt); local ny = GSMap.GetTileY(next_pt);
+
+            local dx1 = (cx > px) ? 1 : ((cx < px) ? -1 : 0);
+            local dy1 = (cy > py) ? 1 : ((cy < py) ? -1 : 0);
+            local dx2 = (nx > cx) ? 1 : ((nx < cx) ? -1 : 0);
+            local dy2 = (ny > cy) ? 1 : ((ny < cy) ? -1 : 0);
+
+            if ((dx1 != 0 && dy2 != 0 && abs(cx - px) >= 3 && abs(ny - cy) >= 3) ||
+                (dy1 != 0 && dx2 != 0 && abs(cy - py) >= 3 && abs(nx - cx) >= 3)) {
+                out.append(GSMap.GetTileIndex(cx - dx1, cy - dy1));
+                out.append(GSMap.GetTileIndex(cx + dx2, cy + dy2));
+            } else {
+                out.append(cur_pt);
+            }
+        }
+        out.append(wps[wps.len() - 1]);
+        return out;
+    }
+
+    // Maintains an exact 1-tile parallel separation across E-W and N-S corners so tracks never merge into 1 track
     function BuildParallelDownWaypoints(up_wps, down_start, down_end) {
         local down_wps = [down_start];
         for (local i = 1; i < up_wps.len() - 1; i++) {
@@ -951,10 +1027,14 @@ class IdleBot extends GSController {
             local dx_out = GSMap.GetTileX(next_pt) - cx;
             local dy_out = GSMap.GetTileY(next_pt) - cy;
 
-            // Offset +1 X whenever either incoming or outgoing leg runs vertically (N-S), and +1 Y on horizontal (E-W) legs
-            local off_x = (dx_in == 0 || dx_out == 0) ? 1 : 0;
-            local off_y = (dy_in == 0 || dy_out == 0) ? 1 : 0;
-            if (off_x == 0 && off_y == 0) off_y = 1;
+            local off_x = 0;
+            local off_y = 0;
+            if (dx_in > 0 && dy_out > 0) { off_x = -1; off_y = 1; }
+            else if (dx_in > 0 && dy_out < 0) { off_x = 1; off_y = 1; }
+            else if (dy_in > 0 && dx_out > 0) { off_x = -1; off_y = 1; }
+            else if (dy_in < 0 && dx_out > 0) { off_x = 1; off_y = 1; }
+            else if (dx_in == 0 || dx_out == 0) { off_x = -1; }
+            else { off_y = 1; }
 
             down_wps.append(GSMap.GetTileIndex(cx + off_x, cy + off_y));
         }
@@ -972,31 +1052,53 @@ class IdleBot extends GSController {
         local up_next   = GSMap.GetTileIndex(bx + 1, by);
         local down_next = GSMap.GetTileIndex(bx + 1, by + 1);
 
-        local variants = [
+        local geom_variants = [
             [up_start, GSMap.GetTileIndex(bx, ay), up_end],
             [up_start, GSMap.GetTileIndex(ax, by), up_end],
             [up_start, GSMap.GetTileIndex(mx, ay), GSMap.GetTileIndex(mx, by), up_end],
             [up_start, GSMap.GetTileIndex(ax, my), GSMap.GetTileIndex(bx, my), up_end]
         ];
 
-        local contour = this.FindContourRailWaypoints(up_start, up_end);
-        if (contour != null && contour.len() >= 2) variants.append(contour);
+        local pairs_to_test = [];
+        foreach (gv in geom_variants) { local bgv = this.BevelOrthogonalWaypoints(gv); pairs_to_test.append({ up = bgv, down = this.BuildParallelDownWaypoints(bgv, down_start, down_end) }); }
+
+        // 5th variant: independent dual-track contour routing approaching West throat (bx - 1, by) from the West
+        local up_west_entry   = GSMap.GetTileIndex(bx - 1, by);
+        local down_west_entry = GSMap.GetTileIndex(bx - 1, by + 1);
+        local base_forbid = {};
+        base_forbid[up_prev] <- true;
+        base_forbid[down_prev] <- true;
+        base_forbid[up_end] <- true;
+        base_forbid[down_end] <- true;
+        base_forbid[up_next] <- true;
+        base_forbid[down_next] <- true;
+
+        local up_res = this.FindContourRailWaypoints(up_start, up_west_entry, base_forbid, up_prev);
+        if (up_res != null && up_res.wps.len() >= 2) {
+            up_res.wps.append(up_end);
+            local down_forbid = {};
+            foreach (k, v in base_forbid) down_forbid[k] <- true;
+            foreach (k, v in up_res.tile_set) down_forbid[k] <- true;
+
+            local down_res = this.FindContourRailWaypoints(down_start, down_west_entry, down_forbid, down_prev);
+            if (down_res != null && down_res.wps.len() >= 2) {
+                down_res.wps.append(down_end);
+                pairs_to_test.append({ up = up_res.wps, down = down_res.wps });
+            }
+        }
 
         local best_plan = null;
         local best_cost = 999999999;
 
-        for (local v = 0; v < variants.len(); v++) {
+        foreach (pair in pairs_to_test) {
             local test = GSTestMode();
             local acc = GSAccounting();
-            local up_wps = variants[v];
-            local down_wps = this.BuildParallelDownWaypoints(up_wps, down_start, down_end);
-
-            if (this.BuildSignaledPolylineTrack(up_prev, up_wps, up_next, true) &&
-                this.BuildSignaledPolylineTrack(down_prev, down_wps, down_next, false)) {
+            if (this.BuildSignaledPolylineTrack(up_prev, pair.up, up_next, true) &&
+                this.BuildSignaledPolylineTrack(down_prev, pair.down, down_next, false)) {
                 local c = acc.GetCosts();
                 if (c >= 0 && c < best_cost) {
                     best_cost = c;
-                    best_plan = { up_wps = up_wps, down_wps = down_wps, up_prev = up_prev, down_prev = down_prev, up_next = up_next, down_next = down_next, cost = c };
+                    best_plan = { up_wps = pair.up, down_wps = pair.down, up_prev = up_prev, down_prev = down_prev, up_next = up_next, down_next = down_next, cost = c };
                 }
             }
         }
@@ -1067,17 +1169,21 @@ class IdleBot extends GSController {
         local total_capex = 0; local pairs_checked = 0;
 
         foreach (t1, pop1 in towns) {
-            if (pop1 < 1200 || this.TownHasOurTrainStation(t1)) continue;
-            local site_a = this.FindRailTerminalSite(t1);
-            if (!GSMap.IsValidTile(site_a)) continue;
+            if (pop1 < 700 || this.TownHasOurTrainStation(t1)) continue;
 
             foreach (t2, pop2 in towns) {
-                if (t2 <= t1 || pop2 < 1200 || this.TownHasOurTrainStation(t2)) continue;
+                if (t2 <= t1 || pop2 < 700 || this.TownHasOurTrainStation(t2)) continue;
                 local d = GSTile.GetDistanceManhattanToTile(GSTown.GetLocation(t1), GSTown.GetLocation(t2));
                 if (d < 45 || d > 220) continue;
 
+                // Orient west_t (left) -> east_t (right) so East-facing station throats always face each other!
+                local west_t = (GSMap.GetTileX(GSTown.GetLocation(t1)) <= GSMap.GetTileX(GSTown.GetLocation(t2))) ? t1 : t2;
+                local east_t = (west_t == t1) ? t2 : t1;
+                local site_a = this.FindRailTerminalSite(west_t);
+                if (!GSMap.IsValidTile(site_a)) continue;
+
                 pairs_checked++;
-                if (pairs_checked > 10) break;
+                if (pairs_checked > 80) break;
 
                 local unit_cost = GSEngine.GetPrice(loco) + (GSEngine.GetPrice(pass_wag) * 11) + (GSEngine.GetPrice(mail_wag) * 2);
                 local cand_capex = (unit_cost * 2) + (d * 1400) + 120000;
@@ -1090,11 +1196,11 @@ class IdleBot extends GSController {
                 local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_RAIL, d * 2 + 28, cand_capex);
                 if (annual_net <= 0 || (cand_capex / annual_net) > max_payback) continue;
 
-                local site_b = this.FindRailTerminalSite(t2);
+                local site_b = this.FindRailTerminalSite(east_t);
                 if (!GSMap.IsValidTile(site_b)) continue;
 
-                local cand_sta = GSMap.GetTileIndex(GSMap.GetTileX(site_a) + 2, GSMap.GetTileY(site_a) + 1);
-                local cand_stb = GSMap.GetTileIndex(GSMap.GetTileX(site_b) + 2, GSMap.GetTileY(site_b) + 1);
+                local cand_sta = GSMap.GetTileIndex(GSMap.GetTileX(site_a) + 3, GSMap.GetTileY(site_a) + 2);
+                local cand_stb = GSMap.GetTileIndex(GSMap.GetTileX(site_b) + 3, GSMap.GetTileY(site_b) + 2);
                 local cax = GSMap.GetTileX(cand_sta); local cay = GSMap.GetTileY(cand_sta);
                 local cbx = GSMap.GetTileX(cand_stb); local cby = GSMap.GetTileY(cand_stb);
 
@@ -1105,13 +1211,13 @@ class IdleBot extends GSController {
                     GSMap.GetTileIndex(cbx - 2, cby + 1)
                 );
                 if (plan != null) {
-                    town_a = t1; town_b = t2; dist = d;
+                    town_a = west_t; town_b = east_t; dist = d;
                     st_a = cand_sta; st_b = cand_stb;
                     rail_plan = plan; total_capex = cand_capex + plan.cost;
                     break;
                 }
             }
-            if (rail_plan != null || pairs_checked > 10) break;
+            if (rail_plan != null || pairs_checked > 80) break;
         }
 
         if (rail_plan == null) {
@@ -1131,19 +1237,52 @@ class IdleBot extends GSController {
         if (!GSRail.BuildRailStation(st_b, GSRail.RAILTRACK_NE_SW, 2, 7, GSStation.STATION_NEW)) { GSTile.DemolishTile(st_a); return; }
         this.MarkStationProtected(st_b);
 
-        local depot_a = GSMap.GetTileIndex(ax - 1, ay);
-        GSRail.BuildRailDepot(depot_a, st_a);
-        GSRail.BuildRail(depot_a, st_a, GSMap.GetTileIndex(ax + 1, ay));
+        // --- STATION A (West Terminal): North Loop (ay - 1) + Connected North Depot (ay - 2) ---
+        local depot_a = GSMap.GetTileIndex(ax + 3, ay - 2);
+        GSRail.BuildRailDepot(depot_a, GSMap.GetTileIndex(ax + 3, ay - 1));
+        GSRail.BuildRail(depot_a, GSMap.GetTileIndex(ax + 3, ay - 1), GSMap.GetTileIndex(ax + 2, ay - 1));
 
-        // Wire Station A east throat & twin mainline entry stubs
+        // West entry fan (ax - 1) splitting North loop (ax - 2, ay) into Platform 0 & Platform 1
+        GSRail.BuildRail(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), st_a);
+        GSRail.BuildRail(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), GSMap.GetTileIndex(ax - 1, ay + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(ax - 1, ay), GSMap.GetTileIndex(ax - 1, ay + 1), GSMap.GetTileIndex(ax, ay + 1));
+        GSRail.BuildSignal(GSMap.GetTileIndex(ax - 2, ay), GSMap.GetTileIndex(ax - 1, ay), GSRail.SIGNALTYPE_PBS_ONEWAY);
+
+        // East exit fan (ax + 7) merging Platform 0 & Platform 1 onto Up mainline (ax + 8, ay)
         GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay));
-        GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay + 1), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 8, ay + 1));
-        GSRail.BuildRail(GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 8, ay + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay + 1), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 7, ay));
+        GSRail.BuildRail(GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay));
 
-        // Wire Station B west throat & twin mainline exit stubs
+        // North return loop (ay - 1) from Down mainline (ax + 8, ay + 1) -> West entry (ax - 2, ay)
+        GSRail.BuildRail(GSMap.GetTileIndex(ax + 8, ay + 1), GSMap.GetTileIndex(ax + 9, ay + 1), GSMap.GetTileIndex(ax + 9, ay));
+        this.BuildSignaledPolylineTrack(
+            GSMap.GetTileIndex(ax + 9, ay + 1),
+            [GSMap.GetTileIndex(ax + 9, ay - 1), GSMap.GetTileIndex(ax - 2, ay - 1), GSMap.GetTileIndex(ax - 2, ay)],
+            GSMap.GetTileIndex(ax - 1, ay),
+            false
+        );
+
+        // --- STATION B (East Terminal): South-East Loop (by + 2) + Connected South-East Depot (by + 3) ---
+        local depot_b = GSMap.GetTileIndex(bx + 3, by + 3);
+        GSRail.BuildRailDepot(depot_b, GSMap.GetTileIndex(bx + 3, by + 2));
+        GSRail.BuildRail(depot_b, GSMap.GetTileIndex(bx + 3, by + 2), GSMap.GetTileIndex(bx + 2, by + 2));
+
+        // West entry fan (bx - 1) splitting arriving Up mainline (bx - 2, by) into Platform 0 & Platform 1 (zero crossing!)
         GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), st_b);
-        GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by + 1), GSMap.GetTileIndex(bx - 1, by + 1), GSMap.GetTileIndex(bx, by + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1));
         GSRail.BuildRail(GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1), GSMap.GetTileIndex(bx, by + 1));
+        GSRail.BuildSignal(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), GSRail.SIGNALTYPE_PBS_ONEWAY);
+
+        // East exit fan (bx + 7) merging Platform 0 & Platform 1 -> South-East return loop (by + 2) -> Down mainline (bx - 1, by + 1)
+        GSRail.BuildRail(GSMap.GetTileIndex(bx + 6, by), GSMap.GetTileIndex(bx + 7, by), GSMap.GetTileIndex(bx + 7, by + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(bx + 6, by + 1), GSMap.GetTileIndex(bx + 7, by + 1), GSMap.GetTileIndex(bx + 8, by + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(bx + 7, by), GSMap.GetTileIndex(bx + 7, by + 1), GSMap.GetTileIndex(bx + 8, by + 1));
+        this.BuildSignaledPolylineTrack(
+            GSMap.GetTileIndex(bx + 7, by + 1),
+            [GSMap.GetTileIndex(bx + 8, by + 1), GSMap.GetTileIndex(bx + 8, by + 2), GSMap.GetTileIndex(bx - 1, by + 2), GSMap.GetTileIndex(bx - 1, by + 1)],
+            GSMap.GetTileIndex(bx - 2, by + 1),
+            false
+        );
 
         // Execute the pre-verified twin mainline in live mode
         this.BuildSignaledPolylineTrack(rail_plan.up_prev, rail_plan.up_wps, rail_plan.up_next, true);
@@ -4651,7 +4790,7 @@ class IdleBot extends GSController {
             local cur_st = GSStation.GetStationID(GSVehicle.GetLocation(v_id));
             local pass_cid = this.GetPassengerCargoID();
             if (GSStation.IsValidStation(cur_st) && GSCargo.IsValidCargo(pass_cid) && GSStation.GetCargoWaiting(cur_st, pass_cid) > 40) {
-                continue; // Never hold a bus when 40+ passengers are waitingÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Âkeep ratings high!
+                continue; // Never hold a bus when 40+ passengers are waiting - keep ratings high!
             }
             local shared = GSVehicleList_SharedOrders(v_id);
             if (shared.Count() < 2) continue;
