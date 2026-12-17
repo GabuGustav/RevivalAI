@@ -60,6 +60,7 @@ class IdleBot extends GSController {
     }
 
     last_road_cleanup_tick = 0;
+    last_rail_fail_reason = "";
 
     // Removes derelict company-owned dead-end road stubs and orphaned bridges not serving any station, depot, or airport reserve
     function CleanDerelictRoadInfrastructure(force = false) {
@@ -286,21 +287,26 @@ class IdleBot extends GSController {
                         this.Sleep(150);
                         continue;
                     }
-                    for (local attempt = 0; attempt < 4; attempt++) {
-                        local phase = (this.expand_phase + attempt) % 4;
-                        if (phase == 0 && can_air) {
-                            this.BuildProfitableAirRoute(min_cash, max_payback);
+                    local can_rail = GSController.GetSetting("autobuy_rail") == 1;
+                    for (local attempt = 0; attempt < 5; attempt++) {
+                        local phase = (this.expand_phase + attempt) % 5;
+                        if (phase == 0 && can_rail) {
+                            this.BuildProfitableExpressRailRoute(min_cash, max_payback);
                             this.expand_phase = 1;
                             break;
-                        } else if (phase == 1 && can_ship) {
-                            this.BuildProfitableShipRoute(min_cash, max_payback);
+                        } else if (phase == 1 && can_air) {
+                            this.BuildProfitableAirRoute(min_cash, max_payback);
                             this.expand_phase = 2;
                             break;
-                        } else if (phase == 2 && can_cargo) {
-                            this.BuildProfitableCargoRoute(min_cash, max_payback);
+                        } else if (phase == 2 && can_ship) {
+                            this.BuildProfitableShipRoute(min_cash, max_payback);
                             this.expand_phase = 3;
                             break;
-                        } else if (phase == 3 && can_bus) {
+                        } else if (phase == 3 && can_cargo) {
+                            this.BuildProfitableCargoRoute(min_cash, max_payback);
+                            this.expand_phase = 4;
+                            break;
+                        } else if (phase == 4 && can_bus) {
                             this.GrowFocusTownAndCompete(min_cash, max_payback);
                             this.expand_phase = 0;
                             break;
@@ -641,6 +647,524 @@ class IdleBot extends GSController {
                     }
                 }
             }
+        }
+    }
+
+    // Selects the fastest NewGRF-compatible rail type that has BOTH a valid locomotive AND valid passenger wagons
+    function SelectBestExpressRailType() {
+        local pass_cargo = this.GetPassengerCargoID();
+        local best_rt = GSRail.RAILTYPE_INVALID;
+        local best_eff_spd = -1;
+
+        foreach (rt, _ in GSRailTypeList()) {
+            if (!GSRail.IsRailTypeAvailable(rt)) continue;
+
+            local loco = this.FindBestTrainLoco(rt);
+            local wag  = this.FindBestTrainWagon(rt, pass_cargo);
+            if (!GSEngine.IsValidEngine(loco) || !GSEngine.IsValidEngine(wag)) continue;
+
+            local loco_spd  = GSEngine.GetMaxSpeed(loco);
+            local track_spd = GSRail.GetMaxSpeed(rt);
+            local eff_spd   = (track_spd > 0 && track_spd < loco_spd) ? track_spd : loco_spd;
+
+            if (eff_spd > best_eff_spd) {
+                best_eff_spd = eff_spd;
+                best_rt = rt;
+            }
+        }
+        return best_rt;
+    }
+
+    function TownHasOurTrainStation(town_id) {
+        local t_tile = GSTown.GetLocation(town_id);
+        foreach (st_id, _ in GSStationList(GSStation.STATION_TRAIN)) {
+            if (GSTile.GetDistanceManhattanToTile(t_tile, GSStation.GetLocation(st_id)) <= 22) return true;
+        }
+        return false;
+    }
+
+    function FindRailTerminalSite(town_id) {
+        local center = GSTown.GetLocation(town_id);
+        local cx = GSMap.GetTileX(center);
+        local cy = GSMap.GetTileY(center);
+        local pass_cargo = this.GetPassengerCargoID();
+        local best_tile = -1;
+        local best_score = -999999;
+
+        for (local r = 3; r <= 18; r++) {
+            for (local dx = -r; dx <= r; dx++) {
+                for (local dy = -r; dy <= r; dy++) {
+                    if (abs(dx) != r && abs(dy) != r) continue;
+                    local tl = GSMap.GetTileIndex(cx + dx, cy + dy);
+                    if (!GSMap.IsValidTile(tl)) continue;
+
+                    local ok = true;
+                    for (local ix = 0; ix < 11 && ok; ix++) {
+                        for (local iy = 0; iy < 6; iy++) {
+                            local t = GSMap.GetTileIndex(GSMap.GetTileX(tl) + ix, GSMap.GetTileY(tl) + iy);
+                            if (!GSMap.IsValidTile(t) || GSTile.IsWaterTile(t) || !GSTile.IsBuildable(t) || GSTile.GetSlope(t) != GSTile.SLOPE_FLAT) {
+                                ok = false; break;
+                            }
+                        }
+                    }
+                    if (!ok) continue;
+
+                    local catch_val = GSCargo.IsValidCargo(pass_cargo) ? GSTile.GetCargoAcceptance(tl, pass_cargo, 11, 6, 4) : 6;
+                    local score = (catch_val * 20) - r;
+                    if (score > best_score) { best_score = score; best_tile = tl; }
+                }
+            }
+            if (GSMap.IsValidTile(best_tile) && r >= 8) break;
+        }
+        return best_tile;
+    }
+
+    // Uses OpenTTD's native LevelTiles tool to flatten tile t (and a 3x3 pad if needed) to exact height target_h
+    function FlattenTileToExactHeight(t, target_h) {
+        if (!GSMap.IsValidTile(t) || GSTile.IsWaterTile(t) || GSTile.IsStationTile(t)) return false;
+
+        // 1. Native single-tile LevelTiles first (matches OpenTTD's Landscaping "Level land" tool)
+        GSTile.LevelTiles(t, t);
+        if (GSTile.GetMinHeight(t) == target_h && GSTile.GetMaxHeight(t) == target_h) return true;
+
+        local tx = GSMap.GetTileX(t);
+        local ty = GSMap.GetTileY(t);
+        local corners = [GSTile.SLOPE_N, GSTile.SLOPE_S, GSTile.SLOPE_E, GSTile.SLOPE_W];
+
+        for (local pass = 0; pass < 6; pass++) {
+            local min_h = GSTile.GetMinHeight(t);
+            local max_h = GSTile.GetMaxHeight(t);
+            if (min_h == target_h && max_h == target_h) return true;
+
+            // Level a 3x3 pad around t first so steep cliffs don't block single-corner raises/lowers
+            local p1 = GSMap.GetTileIndex(tx - 1, ty - 1);
+            local p2 = GSMap.GetTileIndex(tx + 1, ty + 1);
+            if (GSMap.IsValidTile(p1) && GSMap.IsValidTile(p2)) GSTile.LevelTiles(p1, p2);
+
+            if (GSTile.GetMinHeight(t) < target_h) {
+                foreach (c in corners) if (GSTile.GetMinHeight(t) < target_h) GSTile.RaiseTile(t, c);
+            } else if (GSTile.GetMaxHeight(t) > target_h) {
+                foreach (c in corners) if (GSTile.GetMaxHeight(t) > target_h) GSTile.LowerTile(t, c);
+            }
+            GSTile.LevelTiles(t, t);
+        }
+        return (GSTile.GetMinHeight(t) == target_h && GSTile.GetMaxHeight(t) == target_h);
+    }
+
+    // Grades cur & nxt to match prev's elevation so single-corner slopes (slope=1,2,4,8) never block straight track
+    function GradeTileToMatchPrev(prev, cur, nxt) {
+        if (GSRail.BuildRail(prev, cur, nxt)) return true;
+        if (GSTile.IsWaterTile(cur) || GSTile.IsStationTile(cur)) return false;
+
+        if (GSTile.HasTreeOnTile(cur)) GSTile.DemolishTile(cur);
+        if (GSMap.IsValidTile(nxt) && !GSTile.IsWaterTile(nxt) && !GSTile.IsStationTile(nxt) && GSTile.HasTreeOnTile(nxt)) {
+            GSTile.DemolishTile(nxt);
+        }
+        if (GSRail.BuildRail(prev, cur, nxt)) return true;
+
+        local target_h = GSTile.GetMaxHeight(prev);
+        this.FlattenTileToExactHeight(cur, target_h);
+        if (GSRail.BuildRail(prev, cur, nxt)) return true;
+
+        GSTile.LevelTiles(cur, nxt);
+        return GSRail.BuildRail(prev, cur, nxt);
+    }
+
+    // Lays a continuous multi-waypoint track with slope leveling, bridges (up to 10 tiles), tunnels, final throat join, and PBS signals
+    function BuildSignaledPolylineTrack(entry_prev_tile, waypoints, exit_next_tile, signal_dir_forward = true) {
+        if (waypoints == null || waypoints.len() < 2) return false;
+        local prev = entry_prev_tile;
+        local step_count = 0;
+
+        for (local w = 0; w < waypoints.len() - 1; w++) {
+            local p1 = waypoints[w];
+            local p2 = waypoints[w + 1];
+            local x1 = GSMap.GetTileX(p1); local y1 = GSMap.GetTileY(p1);
+            local x2 = GSMap.GetTileX(p2); local y2 = GSMap.GetTileY(p2);
+            if (x1 == x2 && y1 == y2) continue;
+
+            local dx = (x2 > x1) ? 1 : ((x2 < x1) ? -1 : 0);
+            local dy = (y2 > y1) ? 1 : ((y2 < y1) ? -1 : 0);
+            local cx = x1; local cy = y1;
+
+            while (cx != x2 || cy != y2) {
+                local cur = GSMap.GetTileIndex(cx, cy);
+                local nxt = GSMap.GetTileIndex(cx + dx, cy + dy);
+                if (!GSMap.IsValidTile(cur) || !GSMap.IsValidTile(nxt)) return false;
+
+                if (!GSRail.BuildRail(prev, cur, nxt)) {
+                    // 1. Grade cur & nxt to match prev's height (or raise shallow coast tile)
+                    local solved = this.GradeTileToMatchPrev(prev, cur, nxt);
+                    if (!solved && GSTile.IsCoastTile(cur)) {
+                        if (GSTile.RaiseTile(cur, GSTile.SLOPE_ELEVATED) && GSRail.BuildRail(prev, cur, nxt)) solved = true;
+                    }
+                    local fail_why = GSError.GetLastErrorString();
+
+                    // 2. Try Bridge starting from DRY BANK (prev) - must temporarily clear existing rail on prev so bridge ramp can sit there!
+                    if (!solved && GSMap.IsValidTile(prev) && !GSTile.IsWaterTile(prev) && !GSTile.IsStationTile(prev)) {
+                        local sx = GSMap.GetTileX(prev);
+                        local sy = GSMap.GetTileY(prev);
+                        local prev_prev = GSMap.GetTileIndex(sx - dx, sy - dy);
+
+                        // Remove single track piece on prev so GSBridge.BuildBridge has a clean ramp tile
+                        local had_prev_rail = GSRail.IsRailTile(prev);
+                        if (had_prev_rail) GSRail.RemoveRail(prev, prev_prev, cur);
+
+                        local head_min = GSTile.GetMinHeight(prev);
+                        local head_max = GSTile.GetMaxHeight(prev);
+                        // If prev is a sloped shore bank (head_min != head_max), bridge deck sits at head_max; match flat target at head_max
+                        if (head_min != head_max) head_min = head_max;
+
+                        // In GSTestMode(), terraforming does not mutate map heights for subsequent calls;
+                        // scan spans 2..32 for a dry bank tile that naturally matches prev's exact elevation!
+                        for (local span = 2; span <= 32; span++) {
+                            local bx = sx + (dx * span); local by = sy + (dy * span);
+                            if ((dx > 0 && bx > x2) || (dx < 0 && bx < x2) || (dy > 0 && by > y2) || (dy < 0 && by < y2)) break;
+                            local target = GSMap.GetTileIndex(bx, by);
+                            if (!GSMap.IsValidTile(target)) break;
+                            if (GSTile.IsWaterTile(target) || GSTile.IsStationTile(target)) continue;
+
+                            // Skip banks at a different elevation unless they sit at the exact same height as prev
+                            if (GSTile.GetMaxHeight(target) != head_max || GSTile.GetMinHeight(target) != head_min) continue;
+
+                            local b_list = GSBridgeList_Length(span + 1);
+                            if (b_list.Count() == 0) continue;
+                            local b_type = b_list.Begin();
+
+                            local built = GSBridge.BuildBridge(GSVehicle.VT_RAIL, b_type, prev, target);
+                            if (built) {
+                                prev = GSMap.GetTileIndex(bx - dx, by - dy);
+                                cx = bx; cy = by;
+                                solved = true;
+                                break;
+                            }
+                        }
+
+                        if (!solved) {
+                            local err_s = GSError.GetLastErrorString();
+                            fail_why = "Bridge from (" + sx + "," + sy + ") h=" + head_min + "-" + head_max + " failed [" + err_s + "]";
+                            if (had_prev_rail && GSMap.IsValidTile(prev_prev)) GSRail.BuildRail(prev_prev, prev, cur);
+                        }
+                    }
+
+                    // 3. Try Tunnel through steep dry mountain ridge (never on water)
+                    if (!solved && !GSTile.IsWaterTile(cur) && GSTunnel.BuildTunnel(GSVehicle.VT_RAIL, cur)) {
+                        local t_end = GSTunnel.GetOtherTunnelEnd(cur);
+                        if (GSMap.IsValidTile(t_end)) {
+                            local tx = GSMap.GetTileX(t_end); local ty = GSMap.GetTileY(t_end);
+                            if ((dx == 0 || (dx > 0 && tx <= x2) || (dx < 0 && tx >= x2)) &&
+                                (dy == 0 || (dy > 0 && ty <= y2) || (dy < 0 && ty >= y2))) {
+                                prev = GSMap.GetTileIndex(tx - dx, ty - dy);
+                                cx = tx; cy = ty;
+                                solved = true;
+                                continue;
+                            }
+                        }
+                    }
+
+                    if (!solved) {
+                        this.last_rail_fail_reason = "Track blocked at (" + cx + "," + cy + ") h=" + GSTile.GetMaxHeight(cur) + " slope=" + GSTile.GetSlope(cur) + " [" + fail_why + "]";
+                        return false;
+                    }
+                }
+
+                step_count++;
+                if ((step_count % 6) == 0 && !GSTile.IsStationTile(cur) && !GSBridge.IsBridgeTile(cur)) {
+                    GSRail.BuildSignal(cur, signal_dir_forward ? nxt : prev, GSRail.SIGNALTYPE_PBS_ONEWAY);
+                }
+
+                prev = cur;
+                cx += dx; cy += dy;
+            }
+        }
+
+        // Connect final waypoint tile directly into exit_next_tile (the destination throat)
+        local last_wp = waypoints[waypoints.len() - 1];
+        if (!GSRail.BuildRail(prev, last_wp, exit_next_tile)) {
+            GSTile.LevelTiles(last_wp, last_wp);
+            if (!GSRail.BuildRail(prev, last_wp, exit_next_tile)) {
+                this.last_rail_fail_reason = "Throat join failed at (" + GSMap.GetTileX(last_wp) + "," + GSMap.GetTileY(last_wp) + ") [" + GSError.GetLastErrorString() + "]";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function FindContourRailWaypoints(start_t, goal_t) {
+        local sx = GSMap.GetTileX(start_t); local sy = GSMap.GetTileY(start_t);
+        local gx = GSMap.GetTileX(goal_t);  local gy = GSMap.GetTileY(goal_t);
+        local max_d = GSTile.GetDistanceManhattanToTile(start_t, goal_t);
+        if (max_d > 240) return null;
+
+        local step = 2;
+        local queue = [start_t];
+        local came_from = {};
+        came_from[start_t] <- -1;
+        local head = 0;
+        local dirs = [[step, 0], [-step, 0], [0, step], [0, -step]];
+
+        while (head < queue.len() && head < 18000) {
+            local cur = queue[head++];
+            local cx = GSMap.GetTileX(cur);
+            local cy = GSMap.GetTileY(cur);
+
+            if (abs(cx - gx) <= step && abs(cy - gy) <= step) {
+                local wps = [goal_t];
+                local s = cur;
+                while (s != -1) { wps.append(s); s = came_from[s]; }
+                wps.reverse();
+                return wps;
+            }
+
+            local cur_h = GSTile.GetMaxHeight(cur);
+            foreach (d in dirs) {
+                local nx = cx + d[0]; local ny = cy + d[1];
+                local nxt = GSMap.GetTileIndex(nx, ny);
+                if (!GSMap.IsValidTile(nxt) || came_from.rawin(nxt)) continue;
+                if ((abs(nx - gx) + abs(ny - gy)) > (max_d + 130)) continue;
+                if (GSTile.IsWaterTile(nxt) || !GSTile.IsBuildable(nxt)) continue;
+                if (abs(GSTile.GetMaxHeight(nxt) - cur_h) > 2) continue;
+
+                // Ensure intermediate 1-tile midpoint is also buildable land (not water/town building)
+                local mid = GSMap.GetTileIndex(cx + (d[0] / 2), cy + (d[1] / 2));
+                if (!GSMap.IsValidTile(mid) || GSTile.IsWaterTile(mid) || !GSTile.IsBuildable(mid)) continue;
+
+                came_from[nxt] <- cur;
+                queue.append(nxt);
+            }
+        }
+        return null;
+    }
+
+    // Computes properly spaced parallel Down-track waypoints (+1 Y on horizontal legs, +1 X on vertical legs)
+    function BuildParallelDownWaypoints(up_wps, down_start, down_end) {
+        local down_wps = [down_start];
+        for (local i = 1; i < up_wps.len() - 1; i++) {
+            local prev_pt = up_wps[i - 1];
+            local cur_pt  = up_wps[i];
+            local next_pt = up_wps[i + 1];
+
+            local cx = GSMap.GetTileX(cur_pt);
+            local cy = GSMap.GetTileY(cur_pt);
+            local dx_in  = cx - GSMap.GetTileX(prev_pt);
+            local dy_in  = cy - GSMap.GetTileY(prev_pt);
+            local dx_out = GSMap.GetTileX(next_pt) - cx;
+            local dy_out = GSMap.GetTileY(next_pt) - cy;
+
+            // Offset +1 X whenever either incoming or outgoing leg runs vertically (N-S), and +1 Y on horizontal (E-W) legs
+            local off_x = (dx_in == 0 || dx_out == 0) ? 1 : 0;
+            local off_y = (dy_in == 0 || dy_out == 0) ? 1 : 0;
+            if (off_x == 0 && off_y == 0) off_y = 1;
+
+            down_wps.append(GSMap.GetTileIndex(cx + off_x, cy + off_y));
+        }
+        down_wps.append(down_end);
+        return down_wps;
+    }
+
+    function PlanTwinOneWayMainline(up_start, down_start, up_end, down_end) {
+        local ax = GSMap.GetTileX(up_start); local ay = GSMap.GetTileY(up_start);
+        local bx = GSMap.GetTileX(up_end);   local by = GSMap.GetTileY(up_end);
+        local mx = (ax + bx) / 2;            local my = (ay + by) / 2;
+
+        local up_prev   = GSMap.GetTileIndex(ax - 1, ay);
+        local down_prev = GSMap.GetTileIndex(ax - 1, ay + 1);
+        local up_next   = GSMap.GetTileIndex(bx + 1, by);
+        local down_next = GSMap.GetTileIndex(bx + 1, by + 1);
+
+        local variants = [
+            [up_start, GSMap.GetTileIndex(bx, ay), up_end],
+            [up_start, GSMap.GetTileIndex(ax, by), up_end],
+            [up_start, GSMap.GetTileIndex(mx, ay), GSMap.GetTileIndex(mx, by), up_end],
+            [up_start, GSMap.GetTileIndex(ax, my), GSMap.GetTileIndex(bx, my), up_end]
+        ];
+
+        local contour = this.FindContourRailWaypoints(up_start, up_end);
+        if (contour != null && contour.len() >= 2) variants.append(contour);
+
+        local best_plan = null;
+        local best_cost = 999999999;
+
+        for (local v = 0; v < variants.len(); v++) {
+            local test = GSTestMode();
+            local acc = GSAccounting();
+            local up_wps = variants[v];
+            local down_wps = this.BuildParallelDownWaypoints(up_wps, down_start, down_end);
+
+            if (this.BuildSignaledPolylineTrack(up_prev, up_wps, up_next, true) &&
+                this.BuildSignaledPolylineTrack(down_prev, down_wps, down_next, false)) {
+                local c = acc.GetCosts();
+                if (c >= 0 && c < best_cost) {
+                    best_cost = c;
+                    best_plan = { up_wps = up_wps, down_wps = down_wps, up_prev = up_prev, down_prev = down_prev, up_next = up_next, down_next = down_next, cost = c };
+                }
+            }
+        }
+        return best_plan;
+    }
+
+    function ExpandRailPlatformsIfNeeded() {
+        foreach (st_id, _ in GSStationList(GSStation.STATION_TRAIN)) {
+            local veh_cnt = GSVehicleList_Station(st_id).Count();
+            if (veh_cnt == 0) continue;
+
+            local st_tile = GSStation.GetLocation(st_id);
+            if (!GSRail.IsRailTile(st_tile)) continue;
+            GSRail.SetCurrentRailType(GSRail.GetRailType(st_tile));
+
+            local sx = GSMap.GetTileX(st_tile);
+            local sy = GSMap.GetTileY(st_tile);
+            local cur_platforms = 1;
+            for (local dy = 1; dy <= 11; dy++) {
+                local chk = GSMap.GetTileIndex(sx, sy + dy);
+                if (GSMap.IsValidTile(chk) && GSStation.GetStationID(chk) == st_id) cur_platforms++;
+                else break;
+            }
+
+            local needed = (veh_cnt / 5) + 1;
+            if (needed > 12) needed = 12;
+
+            if (cur_platforms < needed) {
+                local next_y = sy + cur_platforms;
+                local new_pt = GSMap.GetTileIndex(sx, next_y);
+                if (GSMap.IsValidTile(new_pt) && GSTile.IsBuildable(new_pt)) {
+                    if (GSRail.BuildRailStation(new_pt, GSRail.RAILTRACK_NE_SW, 1, 7, st_id)) {
+                        local wt = GSMap.GetTileIndex(sx - 1, next_y);
+                        local wm = GSMap.GetTileIndex(sx - 1, next_y - 1);
+                        local et = GSMap.GetTileIndex(sx + 7, next_y);
+                        local em = GSMap.GetTileIndex(sx + 7, next_y - 1);
+                        GSRail.BuildRail(wt, new_pt, GSMap.GetTileIndex(sx + 1, next_y));
+                        GSRail.BuildRail(wm, wt, new_pt);
+                        GSRail.BuildRail(GSMap.GetTileIndex(sx + 6, next_y), et, em);
+                        GSLog.Info("Expanded " + GSStation.GetName(st_id) + " to " + (cur_platforms + 1) + "x7 platforms!");
+                    }
+                }
+            }
+        }
+    }
+
+    function BuildProfitableExpressRailRoute(min_cash, max_payback) {
+        this.ExpandRailPlatformsIfNeeded();
+        if (!this.HasVehicleSlot(GSVehicle.VT_RAIL, 2)) return;
+
+        local rt = this.SelectBestExpressRailType();
+        if (rt == GSRail.RAILTYPE_INVALID) return;
+        GSRail.SetCurrentRailType(rt);
+
+        local pass_cargo = this.GetPassengerCargoID();
+        local mail_cargo = this.GetMailCargoID();
+        local loco = this.FindBestTrainLoco(rt);
+        local pass_wag = this.FindBestTrainWagon(rt, pass_cargo);
+        local mail_wag = GSCargo.IsValidCargo(mail_cargo) ? this.FindBestTrainWagon(rt, mail_cargo) : pass_wag;
+        if (!GSEngine.IsValidEngine(loco) || !GSEngine.IsValidEngine(pass_wag)) return;
+
+        local towns = GSTownList();
+        towns.Valuate(GSTown.GetPopulation);
+        towns.Sort(GSList.SORT_BY_VALUE, false);
+
+        local town_a = -1; local town_b = -1; local dist = 0;
+        local st_a = -1; local st_b = -1; local rail_plan = null;
+        local total_capex = 0; local pairs_checked = 0;
+
+        foreach (t1, pop1 in towns) {
+            if (pop1 < 1200 || this.TownHasOurTrainStation(t1)) continue;
+            local site_a = this.FindRailTerminalSite(t1);
+            if (!GSMap.IsValidTile(site_a)) continue;
+
+            foreach (t2, pop2 in towns) {
+                if (t2 <= t1 || pop2 < 1200 || this.TownHasOurTrainStation(t2)) continue;
+                local d = GSTile.GetDistanceManhattanToTile(GSTown.GetLocation(t1), GSTown.GetLocation(t2));
+                if (d < 45 || d > 220) continue;
+
+                pairs_checked++;
+                if (pairs_checked > 10) break;
+
+                local unit_cost = GSEngine.GetPrice(loco) + (GSEngine.GetPrice(pass_wag) * 11) + (GSEngine.GetPrice(mail_wag) * 2);
+                local cand_capex = (unit_cost * 2) + (d * 1400) + 120000;
+                local speed = GSEngine.GetMaxSpeed(loco);
+                local cap = GSEngine.GetCapacity(pass_wag) * 11;
+                local days = (d * 20) / (speed > 0 ? speed : 100);
+                if (days < 6) days = 6;
+
+                local raw_net = (((GSCargo.GetCargoIncome(pass_cargo, d, days) * cap * 0.75) * (365.0 / (days * 2.2))) - GSEngine.GetRunningCost(loco)) * 2;
+                local annual_net = this.AdjustNetProfitForGameSettings(raw_net, GSVehicle.VT_RAIL, d * 2 + 28, cand_capex);
+                if (annual_net <= 0 || (cand_capex / annual_net) > max_payback) continue;
+
+                local site_b = this.FindRailTerminalSite(t2);
+                if (!GSMap.IsValidTile(site_b)) continue;
+
+                local cand_sta = GSMap.GetTileIndex(GSMap.GetTileX(site_a) + 2, GSMap.GetTileY(site_a) + 1);
+                local cand_stb = GSMap.GetTileIndex(GSMap.GetTileX(site_b) + 2, GSMap.GetTileY(site_b) + 1);
+                local cax = GSMap.GetTileX(cand_sta); local cay = GSMap.GetTileY(cand_sta);
+                local cbx = GSMap.GetTileX(cand_stb); local cby = GSMap.GetTileY(cand_stb);
+
+                local plan = this.PlanTwinOneWayMainline(
+                    GSMap.GetTileIndex(cax + 8, cay),
+                    GSMap.GetTileIndex(cax + 8, cay + 1),
+                    GSMap.GetTileIndex(cbx - 2, cby),
+                    GSMap.GetTileIndex(cbx - 2, cby + 1)
+                );
+                if (plan != null) {
+                    town_a = t1; town_b = t2; dist = d;
+                    st_a = cand_sta; st_b = cand_stb;
+                    rail_plan = plan; total_capex = cand_capex + plan.cost;
+                    break;
+                }
+            }
+            if (rail_plan != null || pairs_checked > 10) break;
+        }
+
+        if (rail_plan == null) {
+            local why = (this.last_rail_fail_reason != "") ? this.last_rail_fail_reason : "No flat 11x6 terminal plots or ROI exceeded " + max_payback + " yrs across " + pairs_checked + " city pairs";
+            GSLog.Error("[RAIL BLOCKED] " + GSRail.GetName(rt) + " (" + GSEngine.GetName(loco) + ") - " + why);
+            return;
+        }
+        if (!this.EnsureOperatingProfitFunds(min_cash, total_capex, true)) return;
+
+        this.EnsureTownCouncilApproval(town_a);
+        this.EnsureTownCouncilApproval(town_b);
+        local ax = GSMap.GetTileX(st_a); local ay = GSMap.GetTileY(st_a);
+        local bx = GSMap.GetTileX(st_b); local by = GSMap.GetTileY(st_b);
+
+        if (!GSRail.BuildRailStation(st_a, GSRail.RAILTRACK_NE_SW, 2, 7, GSStation.STATION_NEW)) return;
+        this.MarkStationProtected(st_a);
+        if (!GSRail.BuildRailStation(st_b, GSRail.RAILTRACK_NE_SW, 2, 7, GSStation.STATION_NEW)) { GSTile.DemolishTile(st_a); return; }
+        this.MarkStationProtected(st_b);
+
+        local depot_a = GSMap.GetTileIndex(ax - 1, ay);
+        GSRail.BuildRailDepot(depot_a, st_a);
+        GSRail.BuildRail(depot_a, st_a, GSMap.GetTileIndex(ax + 1, ay));
+
+        // Wire Station A east throat & twin mainline entry stubs
+        GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay), GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 8, ay));
+        GSRail.BuildRail(GSMap.GetTileIndex(ax + 6, ay + 1), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 8, ay + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(ax + 7, ay), GSMap.GetTileIndex(ax + 7, ay + 1), GSMap.GetTileIndex(ax + 8, ay + 1));
+
+        // Wire Station B west throat & twin mainline exit stubs
+        GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by), GSMap.GetTileIndex(bx - 1, by), st_b);
+        GSRail.BuildRail(GSMap.GetTileIndex(bx - 2, by + 1), GSMap.GetTileIndex(bx - 1, by + 1), GSMap.GetTileIndex(bx, by + 1));
+        GSRail.BuildRail(GSMap.GetTileIndex(bx - 1, by), GSMap.GetTileIndex(bx - 1, by + 1), GSMap.GetTileIndex(bx, by + 1));
+
+        // Execute the pre-verified twin mainline in live mode
+        this.BuildSignaledPolylineTrack(rail_plan.up_prev, rail_plan.up_wps, rail_plan.up_next, true);
+        this.BuildSignaledPolylineTrack(rail_plan.down_prev, rail_plan.down_wps, rail_plan.down_next, false);
+
+        local t1 = GSVehicle.BuildVehicle(depot_a, loco);
+        if (GSVehicle.IsValidVehicle(t1)) {
+            for (local p = 0; p < 11; p++) {
+                local pw = GSVehicle.BuildVehicle(depot_a, pass_wag);
+                if (GSVehicle.IsValidVehicle(pw)) { GSVehicle.RefitVehicle(pw, pass_cargo); GSVehicle.MoveWagon(pw, 0, t1, 0); }
+            }
+            for (local m = 0; m < 2; m++) {
+                local mw = GSVehicle.BuildVehicle(depot_a, mail_wag);
+                if (GSVehicle.IsValidVehicle(mw)) { if (GSCargo.IsValidCargo(mail_cargo)) GSVehicle.RefitVehicle(mw, mail_cargo); GSVehicle.MoveWagon(mw, 0, t1, 0); }
+            }
+            GSOrder.AppendOrder(t1, st_a, GSOrder.OF_NONE);
+            GSOrder.AppendOrder(t1, st_b, GSOrder.OF_NONE);
+            this.EnsureVehicleRunning(t1);
+            local t2 = GSVehicle.CloneVehicle(depot_a, t1, true);
+            if (GSVehicle.IsValidVehicle(t2)) this.EnsureVehicleRunning(t2);
+            this.SendROIAdvisoryNews("Inter-City Express Rail (2x7): " + GSTown.GetName(town_a) + " <-> " + GSTown.GetName(town_b), pass_cargo, st_a);
         }
     }
 
@@ -4127,7 +4651,7 @@ class IdleBot extends GSController {
             local cur_st = GSStation.GetStationID(GSVehicle.GetLocation(v_id));
             local pass_cid = this.GetPassengerCargoID();
             if (GSStation.IsValidStation(cur_st) && GSCargo.IsValidCargo(pass_cid) && GSStation.GetCargoWaiting(cur_st, pass_cid) > 40) {
-                continue; // Never hold a bus when 40+ passengers are waitingÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Âkeep ratings high!
+                continue; // Never hold a bus when 40+ passengers are waitingÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Âkeep ratings high!
             }
             local shared = GSVehicleList_SharedOrders(v_id);
             if (shared.Count() < 2) continue;
@@ -4387,96 +4911,3 @@ class IdleBot extends GSController {
         return best_depot;
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
